@@ -18,8 +18,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
 )
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_offload.base import (
-    GPULoadStoreSpec,
-    LoadStoreSpec,
+    GroupTransfer,
     OffloadKey,
     PrepareStoreOutput,
     ReqContext,
@@ -83,8 +82,7 @@ class StoreJobSink(Protocol):
         self,
         req_id: ReqId,
         positions: Mapping[OffloadKey, int],
-        src_spec: GPULoadStoreSpec,
-        dst_spec: LoadStoreSpec,
+        groups: list[GroupTransfer],
         *,
         fenced_block_ids: list[int] | None = None,
         deferred_fence_block_ids: list[int] | None = None,
