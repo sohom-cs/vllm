@@ -3,33 +3,68 @@
 """Checks the connector's lookup walk against a brute-force search for the hit."""
 
 import random
+from typing import NamedTuple
 
 import pytest
 import torch
 
 from tests.v1.kv_connector.unit.offloading_connector.utils import (
+    MockOffloadingSpec,
     make_kv_cache_group,
+    mamba_layer,
     sliding_window_layer,
 )
+from tests.v1.kv_connector.unit.utils import (
+    as_single_stage,
+    create_request,
+    create_vllm_config,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
+    build_offloading_config,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
+    OffloadingConnectorScheduler,
+)
 from vllm.utils.math_utils import cdiv
-from vllm.v1.kv_cache_interface import AttentionSpec
-from vllm.v1.kv_offload.base import LookupResult
+from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
+from vllm.v1.kv_offload.base import LookupResult, make_offload_key
 
-# Per KV cache group: tokens per chunk, and the attention window (None: full).
+HIT, PENDING, RETRY, MISS = (
+    LookupResult.HIT,
+    LookupResult.HIT_PENDING,
+    LookupResult.RETRY,
+    LookupResult.MISS,
+)
+SHAPE = {"num_kv_heads": 1, "head_size": 1, "dtype": torch.float32}
+
+
+class Group(NamedTuple):
+    """An attention KV cache group."""
+
+    chunk: int  # In tokens.
+    window: int | None = None
+    # A DFlash drafter: its window ends with the request, not with the hit.
+    draft: bool = False
+
+
 LAYOUTS = {
-    "full": [(4, None)],
-    "window": [(4, 9)],
-    "two_windows": [(4, 5), (4, 13)],
-    "full_and_window": [(4, None), (4, 9)],
-    "full_and_two_windows": [(4, None), (4, 6), (4, 16)],
-    "large_full_chunks": [(16, None), (4, 9)],
-    "large_window_chunks": [(4, None), (16, 24)],
-    "three_chunk_sizes": [(8, None), (4, 11), (16, 20)],
+    "full": [Group(4)],
+    "window": [Group(4, 9)],
+    "two_windows": [Group(4, 5), Group(4, 13)],
+    "full_and_window": [Group(4), Group(4, 9)],
+    "full_and_two_windows": [Group(4), Group(4, 6), Group(4, 16)],
+    "large_full_chunks": [Group(16), Group(4, 9)],
+    "large_window_chunks": [Group(4), Group(16, 24)],
+    "three_chunk_sizes": [Group(8), Group(4, 11), Group(16, 20)],
+    "draft": [Group(16), Group(4, 16, draft=True)],
+    "draft_and_window": [Group(8), Group(4, 11), Group(4, 24, draft=True)],
+    "large_draft_chunks": [Group(4), Group(16, 24, draft=True)],
 }
 
 
 def longest_hit(
-    layout: list[tuple[int, int | None]],
+    layout: list[Group],
     statuses: list[list[LookupResult]],
     num_tokens: int,
     num_computed: int,
@@ -37,25 +72,30 @@ def longest_hit(
 ) -> tuple[int, set[LookupResult]]:
     """Try every boundary. Return the most tokens that can be loaded, and the
     statuses of the chunks this takes."""
-    window_chunks = [chunk for chunk, window in layout if window]
+    window_chunks = [chunk for chunk, window, _ in layout if window]
     # With a window the last prompt token is always computed again.
     cap = min(
-        num_tokens - bool(window_chunks), *(num_tokens // c * c for c, _ in layout)
+        num_tokens - bool(window_chunks),
+        *(num_tokens // g.chunk * g.chunk for g in layout),
     )
     best: tuple[int, set[LookupResult]] = 0, set()
-    if cap - num_computed < max(chunk for chunk, _ in layout):
+    if cap - num_computed < max(group.chunk for group in layout):
         return best
     # A window may cut a larger full-attention chunk, not the other way round.
-    shortest = max(window_chunks, default=layout[0][0])
+    shortest = max(window_chunks, default=layout[0].chunk)
     for end in range(num_computed + shortest, cap + 1):
-        if end != cap and all(end % chunk for chunk, _ in layout):
+        if end != cap and all(end % group.chunk for group in layout):
             continue
         needed = {
-            statuses[group][idx]
-            for group, (chunk, window) in enumerate(layout)
+            group_statuses[idx]
+            for group_statuses, (chunk, window, draft) in zip(statuses, layout)
             for idx in range(
-                # The next token attends to the `window - 1` tokens before it.
-                max(num_computed, end - window + 1 if window else 0) // chunk,
+                # A token attends to the `window - 1` tokens before it.
+                max(
+                    num_computed,
+                    (num_tokens if draft else end) - window + 1 if window else 0,
+                )
+                // chunk,
                 cdiv(end, chunk),
             )
         }
@@ -68,16 +108,22 @@ def longest_hit(
 def test_walk_finds_the_longest_hit(request_runner, name):
     layout = LAYOUTS[name]
     groups = []
-    for idx, (chunk, window) in enumerate(layout):
-        shape = {"num_kv_heads": 1, "head_size": 1, "dtype": torch.float32}
-        groups.append(
-            make_kv_cache_group(
-                [f"layer{idx}"],
-                sliding_window_layer(block_size=chunk, sliding_window=window, **shape)
-                if window
-                else AttentionSpec(block_size=chunk, **shape),
+    for idx, (chunk, window, draft) in enumerate(layout):
+        spec = AttentionSpec(block_size=chunk, **SHAPE)
+        if draft:
+            layer = DFlashSlidingWindowManager.layer_config(
+                spec,
+                sliding_window=window,
+                num_speculative_tokens=1,
+                max_in_flight_steps=1,
             )
-        )
+        elif window:
+            layer = sliding_window_layer(
+                block_size=chunk, sliding_window=window, **SHAPE
+            )
+        else:
+            layer = spec
+        groups.append(make_kv_cache_group([f"layer{idx}"], layer))
     runner = request_runner(
         block_size=4,
         num_gpu_blocks=100,
@@ -85,12 +131,6 @@ def test_walk_finds_the_longest_hit(request_runner, name):
         kv_cache_groups=groups,
     )
     connector = runner.connector_scheduler
-    HIT, PENDING, RETRY, MISS = (
-        LookupResult.HIT,
-        LookupResult.HIT_PENDING,
-        LookupResult.RETRY,
-        LookupResult.MISS,
-    )
     rng = random.Random(name)
     outcomes = set()
     for case in range(300):
@@ -98,8 +138,8 @@ def test_walk_finds_the_longest_hit(request_runner, name):
         num_computed = 16 * rng.randrange(num_tokens // 16)
         weights = rng.choice(((8, 0, 0, 1), (8, 1, 0, 1), (30, 0, 1, 1), (4, 1, 1, 4)))
         statuses = [
-            rng.choices((HIT, PENDING, RETRY, MISS), weights, k=num_tokens // chunk)
-            for chunk, _ in layout
+            rng.choices((HIT, PENDING, RETRY, MISS), weights, k=num_tokens // g.chunk)
+            for g in layout
         ]
         runner.new_request(token_ids=[case] * num_tokens, req_id=str(case))
         states = connector._req_status[str(case)].group_states
@@ -123,9 +163,94 @@ def test_walk_finds_the_longest_hit(request_runner, name):
         allowed = {found} if found == possible and PENDING not in needed else {None}
         if any(RETRY in group for group in statuses):
             allowed.add(None)
-            if possible < layout[0][0]:
+            if possible < layout[0].chunk:
                 # It does not wait for a hit shorter than a full-attention chunk.
                 allowed.add(0)
         assert hit in allowed, (args, found, possible)
         outcomes.add(None if hit is None else hit > 0)
+    assert outcomes == {None, True, False}
+
+
+@pytest.mark.parametrize("num_full,num_mamba", [(1, 1), (2, 1), (1, 2)])
+def test_walk_finds_the_longest_mamba_hit(num_full, num_mamba):
+    """A Mamba state is stored where a prompt ended, so a hit can end inside a
+    block. It takes the partial block of the full-attention groups there."""
+    block, step = 16, 4
+    config = create_vllm_config(
+        block_size=block,
+        kv_connector="OffloadingConnector",
+        kv_connector_extra_config={
+            "spec_name": "MockOffloadingSpec",
+            "spec_module_path": MockOffloadingSpec.__module__,
+        },
+    )
+    config.cache_config.prefix_match_unit = step
+    full = AttentionSpec(block_size=block, **SHAPE)
+    mamba = mamba_layer(
+        enable_prefix_caching=True,
+        block_size=block,
+        shapes=((4, 4),),
+        dtypes=(torch.float32,),
+    )
+    layers = [full] * num_full + [mamba] * num_mamba
+    kv_cache_config = as_single_stage(
+        KVCacheConfig(
+            num_blocks=100,
+            kv_cache_tensors=[],
+            kv_cache_groups=[
+                make_kv_cache_group([f"layer{idx}"], layer)
+                for idx, layer in enumerate(layers)
+            ],
+            cache_hit_alignment_tokens=step,
+        )
+    )
+    spec = MockOffloadingSpec(build_offloading_config(config, kv_cache_config))
+    connector = OffloadingConnectorScheduler(spec, config, kv_cache_config)
+
+    rng = random.Random(num_full * 10 + num_mamba)
+    outcomes = set()
+    for case in range(300):
+        num_tokens = rng.randrange(17, 100)
+        # The scheduler passes whole blocks only.
+        num_computed = block * rng.randrange(cdiv(num_tokens, block))
+        weights = rng.choice(((8, 0, 0, 1), (8, 1, 0, 1), (30, 0, 1, 1), (4, 1, 1, 4)))
+        ends = range(step, num_tokens + 1, step)
+        statuses = [
+            dict(
+                zip(
+                    ends, rng.choices((HIT, PENDING, RETRY, MISS), weights, k=len(ends))
+                )
+            )
+            for _ in layers
+        ]
+        request = create_request(case, num_tokens=num_tokens, block_size=step)
+        connector.on_new_request(request)
+        results = {
+            make_offload_key(request.block_hashes[end // step - 1], group): status
+            for group, group_statuses in enumerate(statuses)
+            for end, status in group_statuses.items()
+        }
+        spec.manager.lookup.side_effect = lambda keys, *_, results=results, **__: [
+            results[key] for key in keys
+        ]
+
+        hit, _ = connector.get_num_new_matched_tokens(request, num_computed)
+
+        # The statuses of what each possible hit takes. The last prompt token is
+        # always computed again.
+        needed = {0: set()}
+        for end in range(num_computed + step, num_tokens, step):
+            taken = {end, *range(num_computed + block, end, block)}
+            needed[end - num_computed] = {
+                *(chunks[at] for chunks in statuses[:num_full] for at in taken),
+                *(states[end] for states in statuses[num_full:]),
+            }
+        args = statuses, num_tokens, num_computed
+        if any(RETRY in group.values() for group in statuses):
+            # A shorter hit may be taken instead of waiting for the answer.
+            assert hit is None or needed[hit] <= {HIT}, args
+        else:
+            found = max(size for size, taken in needed.items() if MISS not in taken)
+            assert hit == (None if PENDING in needed[found] else found), args
+        outcomes.add(None if hit is None else hit % block > 0)
     assert outcomes == {None, True, False}
