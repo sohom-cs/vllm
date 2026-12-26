@@ -582,6 +582,9 @@ class TieringOffloadingManager(OffloadingManager):
         self._inflight_promotion_keys: set[OffloadKey] = set()
         # Keys of in-flight promotions that have not claimed a primary slot.
         self._unallocated_promotion_keys: set[OffloadKey] = set()
+        # The residents that these promotions' plans will pin, and how many are
+        # evictable. Set by the first store of a step that leaves them alone.
+        self._held_residents: tuple[set[OffloadKey], int] | None = None
         # Requests whose promotion failed to allocate primary slots
         # atleast once. Request discarded in _maybe_finalize_request.
         self._promotion_failed_requests: set[str] = set()
@@ -1368,15 +1371,12 @@ class TieringOffloadingManager(OffloadingManager):
         """
         return self.primary_tier.is_invalidated(key)
 
-    def _count_pending_evictable_residents(
-        self,
-        residents: Collection[OffloadKey] = (),
-    ) -> int:
-        """Count evictable primary chunks that `residents` and plans with
-        unmaterialized promotions will pin before allocating. Cancelled and
-        allocation-failed promotion jobs are excluded via `is_pending_alloc`,
-        since they will never claim primary slots."""
-        pending_residents = set(residents)
+    def _get_pending_residents(self) -> set[OffloadKey]:
+        """Keys of the plans with unmaterialized promotions, which pin the
+        resident ones before allocating. Cancelled and allocation-failed
+        promotion jobs are excluded via `is_pending_alloc`, since they will
+        never claim primary slots."""
+        pending_residents: set[OffloadKey] = set()
         pending_promotions = chain(
             (
                 (req_id, entry.keys)
@@ -1392,9 +1392,38 @@ class TieringOffloadingManager(OffloadingManager):
         for req_id, offload_keys in pending_promotions:
             if (state := self._promotion_req_state(req_id, offload_keys)) is not None:
                 pending_residents.update(state.plan_sources)
+        return pending_residents
+
+    def _count_pending_evictable_residents(
+        self,
+        residents: Collection[OffloadKey] = (),
+    ) -> int:
+        """Count evictable primary chunks that `residents` and plans with
+        unmaterialized promotions will pin before allocating."""
         return sum(
-            bool(self.primary_tier.is_evictable(key)) for key in pending_residents
+            bool(self.primary_tier.is_evictable(key))
+            for key in self._get_pending_residents().union(residents)
         )
+
+    def _hold_for_promotions(
+        self, keys: Collection[OffloadKey]
+    ) -> tuple[Collection[OffloadKey], int]:
+        """What a store of `keys` leaves to the queued promotions: residents it
+        must not evict, and the number of available chunks to keep. It covers
+        what `_admit_promotions` counted on. A promotion skips a key the store
+        writes, so that key needs no second slot."""
+        unallocated = self._unallocated_promotion_keys
+        if not unallocated:
+            return (), 0
+        if self._held_residents is None:
+            residents = self._get_pending_residents()
+            num_evictable = sum(
+                bool(self.primary_tier.is_evictable(key)) for key in residents
+            )
+            self._held_residents = residents, num_evictable
+        residents, num_evictable = self._held_residents
+        num_promoted = len(unallocated) - sum(key in unallocated for key in keys)
+        return residents, num_evictable + num_promoted
 
     def _admit_promotions(
         self,
@@ -1809,6 +1838,14 @@ class TieringOffloadingManager(OffloadingManager):
         self._process_finished_jobs()
         state = self._get_req_state(req_context)
 
+        # Queued promotions come before a store that can wait: a running request
+        # keeps its GPU blocks and offers what does not fit again.
+        held_keys, num_held_chunks = (
+            self._hold_for_promotions(keys)
+            if trigger is StoreTrigger.ON_COMPUTE and not drain
+            else ((), 0)
+        )
+
         # Step 2: Store to primary tier (new chunks only).
         # Cascading of these newly-stored chunks to participating tiers
         # happens later in complete_store(), after the GPU→Primary transfer
@@ -1822,7 +1859,13 @@ class TieringOffloadingManager(OffloadingManager):
                 for tier_idx, tier in enumerate(self.secondary_tiers)
             )
         primary_result = self.primary_tier.prepare_store(
-            keys, positions, req_context, trigger=trigger, drain=drain
+            keys,
+            positions,
+            req_context,
+            trigger=trigger,
+            drain=drain,
+            held_keys=held_keys,
+            num_held_chunks=num_held_chunks,
         )
 
         if primary_result is None:
@@ -2204,6 +2247,9 @@ class TieringOffloadingManager(OffloadingManager):
         Called once per scheduler step, as the last manager call of the step,
         from OffloadingConnectorScheduler.build_connector_meta().
         """
+        # The step's stores are over, and the flush below claims slots.
+        self._held_residents = None
+
         # Catch-all poll: guarantees jobs are processed even on steps where
         # lookup()/prepare_store() were never called (e.g. no requests
         # scheduled but a tier still has_pending_work()).

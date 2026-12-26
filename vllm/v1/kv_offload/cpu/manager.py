@@ -489,7 +489,22 @@ class CPUOffloadingManager(OffloadingManager):
         *,
         trigger: StoreTrigger,
         drain: bool = False,
+        held_keys: Collection[OffloadKey] = (),
+        num_held_chunks: int = 0,
     ) -> PrepareStoreOutput | None:
+        """Prepare a GPU-to-CPU store of the offered keys that fit.
+
+        Args:
+            keys: Chunks to store.
+            positions: Each key's end-token position.
+            req_context: Per-request context.
+            trigger: Why the connector asks for the store.
+            drain: Whether the store continues a finished request's tail.
+            held_keys: Residents this store must not evict.
+            num_held_chunks: Available chunks this store must leave, those of
+                `held_keys` included.
+
+        """
         return self._prepare_store(
             keys,
             key_positions(keys, positions),
@@ -497,6 +512,8 @@ class CPUOffloadingManager(OffloadingManager):
             allow_partial=True,
             record_stored=True,
             drain=drain,
+            held_keys=held_keys,
+            num_held_chunks=num_held_chunks,
         )
 
     def _prepare_store(
@@ -508,6 +525,8 @@ class CPUOffloadingManager(OffloadingManager):
         allow_partial: bool = False,
         drain: bool = False,
         record_stored: bool = False,
+        held_keys: Collection[OffloadKey] = (),
+        num_held_chunks: int = 0,
     ) -> PrepareStoreOutput | None:
         keys = list(keys)
         # Expire elapsed leases before eviction and re-insert, even when an idle
@@ -582,10 +601,16 @@ class CPUOffloadingManager(OffloadingManager):
         keys_to_retry: list[OffloadKey] = []
         if allow_partial:
             # Protected chunks are not evicted, so they are not room for the offer.
-            num_storable_keys = (
+            num_storable_keys = max(
+                0,
                 self._get_num_free_chunks()
                 + self._num_evictable_cache_chunks
-                - sum(1 for key in protected if self.is_evictable(key))
+                - num_held_chunks
+                - sum(
+                    1
+                    for key in protected
+                    if key not in held_keys and self.is_evictable(key)
+                ),
             )
             if len(keys_to_store) > num_storable_keys:
                 # Store the lowest positions, so that the groups stay aligned.
@@ -630,7 +655,9 @@ class CPUOffloadingManager(OffloadingManager):
                 return None
             # There is a still a chance for eviction failure as some of the
             # idle chunks might be in the protected list.
-            evicted = self._policy.evict(num_chunks_to_evict, protected)
+            evicted = self._policy.evict(
+                num_chunks_to_evict, protected.union(held_keys)
+            )
             if evicted is None:
                 return None
 

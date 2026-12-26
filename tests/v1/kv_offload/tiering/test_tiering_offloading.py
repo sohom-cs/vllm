@@ -1514,6 +1514,47 @@ class TestTieringOffloadingManager:
         assert self.manager.prepare_store(queued, [16, 32, 48], other, trigger=trigger)
         assert self.manager.commit_hits(wanted, [64, 80], other) is not None
 
+    @pytest.mark.parametrize(
+        "num_residents, trigger, drain, num_stored",
+        [
+            (0, StoreTrigger.ON_COMPUTE, False, 2),
+            (1, StoreTrigger.ON_COMPUTE, False, 2),
+            (0, StoreTrigger.ON_COMPUTE, True, 5),
+            (0, StoreTrigger.ON_PREEMPTION, False, 5),
+        ],
+    )
+    def test_store_leaves_the_room_of_queued_promotions(
+        self, manager_setup, num_residents, trigger, drain, num_stored
+    ):
+        """A store between a commit and the claim of its promotions gets the
+        room beyond them, and does not evict the rest of the hit. A store whose
+        GPU blocks are already free takes the room: waiting could lose it."""
+        hit = to_keys(range(3))
+        for key in hit[num_residents:]:
+            self.secondary_tier1.chunks[key] = True
+        self._start_request()
+        if residents := hit[:num_residents]:
+            positions = positions_for(residents)
+            self.manager.prepare_store(residents, positions, _CTX, trigger=trigger)
+            self.manager.complete_store(residents, positions, _CTX, trigger=trigger)
+            self._simulate_on_schedule_end()
+        assert self.manager.commit_hits(hit, positions_for(hit), _CTX) is not None
+
+        writer = ReqContext(req_id="writer")
+        self._start_request(writer)
+        keys = to_keys(range(10, 15))
+        output = self.manager.prepare_store(
+            keys, positions_for(keys), writer, trigger=trigger, drain=drain
+        )
+        assert output is not None
+        assert output.keys_to_store == keys[:num_stored]
+        assert output.keys_to_retry == keys[num_stored:]
+
+        self._simulate_on_schedule_end()
+        self._simulate_on_schedule_end()
+        committed = self.manager.commit_hits(hit, positions_for(hit), _CTX)
+        assert (committed is not None and committed.readable) == (num_stored == 2)
+
     def test_failed_promotion_submit_frees_its_room(self, manager_setup, monkeypatch):
         """A promotion whose submit raises gives back the room it held."""
         first, second = to_keys(range(3)), to_keys(range(3, 6))
