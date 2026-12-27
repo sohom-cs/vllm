@@ -4800,9 +4800,9 @@ def test_cascade_store_feeds_backpressure_only_written_bytes(
     assert detector._completions == 2
 
 
-def test_tiering_demotes_in_the_primary_tier(manager_lock):
+def test_tiering_demotes_and_holds_in_the_primary_tier(manager_lock):
     primary = CPUPrimaryTierOffloadingManager(
-        num_chunks=2, mmap_region=_mock_mmap_region(2)
+        num_chunks=3, mmap_region=_mock_mmap_region(3)
     )
     secondary = ExampleSecondaryTierManager(
         offloading_spec=_MOCK_OFFLOADING_SPEC,
@@ -4813,8 +4813,8 @@ def test_tiering_demotes_in_the_primary_tier(manager_lock):
         lock=manager_lock, primary_tier=primary, secondary_tiers=[secondary]
     )
     trigger = StoreTrigger.ON_COMPUTE
-    old, superseded, new = to_keys([1, 2, 3])
-    for key in (old, superseded):
+    held, old, superseded, *new = to_keys([1, 2, 3, 4, 5])
+    for key in (held, old, superseded):
         ctx = ReqContext(req_id=f"store-{key!r}")
         manager.on_new_request(ctx)
         assert manager.prepare_store([key], [16], ctx, trigger=trigger) is not None
@@ -4823,12 +4823,13 @@ def test_tiering_demotes_in_the_primary_tier(manager_lock):
         manager.on_request_finished(ctx)
 
     manager.demote([superseded])
+    manager.hold([held], ReqContext(req_id="running"))
 
     ctx = ReqContext(req_id="new")
     manager.on_new_request(ctx)
-    output = manager.prepare_store([new], [16], ctx, trigger=trigger)
+    output = manager.prepare_store(new, [16, 32], ctx, trigger=trigger)
     assert output is not None
-    assert output.evicted_keys == [superseded]
+    assert output.evicted_keys == [superseded, old]
 
 
 def test_tiering_forwards_hints_and_schedule_end_to_primary(monkeypatch, manager_lock):

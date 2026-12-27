@@ -40,7 +40,7 @@ from vllm.v1.kv_offload.base import (
     make_offload_key,
 )
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
-from vllm.v1.request import Request
+from vllm.v1.request import Request, RequestStatus
 
 logger = init_logger(__name__)
 
@@ -150,7 +150,8 @@ class SchedulerOffloadConfig(NamedTuple):
     sync_load_budget_bytes: int = 0
     # KV bytes per token on one worker, summed over the offloaded groups.
     kv_bytes_per_token: int = 0
-    # Demote the window chunks that only an older end of a conversation needs.
+    # Keep what the next turn of a conversation resumes from, and demote the
+    # window chunks that only an older end needs.
     retain_prompt_ends_only: bool = False
 
     # Lookahead block hashes already cover positions past the computed tokens.
@@ -652,6 +653,15 @@ class RequestOffloadState:
         if self.config.offload_prompt_only:
             limits.append(self.req.num_prompt_tokens)
         return min((n for n in limits if n is not None), default=None)
+
+    @property
+    def has_completed(self) -> bool:
+        """Whether the request ran to its end, without an abort or an error."""
+        return self.req.status in (
+            RequestStatus.FINISHED_STOPPED,
+            RequestStatus.FINISHED_LENGTH_CAPPED,
+            RequestStatus.FINISHED_REPETITION,
+        )
 
     def num_offloadable_tokens(self, num_computed_tokens: int) -> int:
         # Only hashed tokens can be keyed; lookahead hashes lag the tokens.

@@ -75,6 +75,12 @@ reads them. With `"retain_prompt_ends_only": true` they are evicted before
 everything else. The last two turns of a conversation keep their states, for the
 next turn and for a retry. So does a prefix that several requests continued.
 
+The option also protects the prefix of a turn that runs longer than the CPU tier
+takes to replace its content. The GPU frees the states at the end of the prompt
+early, so the CPU tier does not evict its copy of them before the turn ends. The
+attention blocks stay on the GPU. Those that the tier evicted in the meantime are
+stored again when the turn ends.
+
 ## Single-Tier Setup (CPU Only)
 
 ```bash
@@ -199,7 +205,7 @@ Use a separate `root_dir` for each weight version or give each version a distinc
 | `eviction_policy` | no | `lru` | both | Primary tier policy: built-in `lru`/`arc`, or a custom `CachePolicy` name (see [Custom Eviction Policies](#custom-eviction-policies)). |
 | `cache_policy_module_path` | no | — | both | Python import path for a custom `CachePolicy` not in the built-in registry. Required only when `eviction_policy` is not built-in and wasn't pre-registered via `CachePolicyFactory` (advanced). |
 | `default_retention_ttl_s` | no | `300` | both | Lease TTL in seconds of a `cpu.retain` hint without `ttl_s`. Must be > 0 and at most `3600`. See [CPU hint retention](#cpu-hint-retention). |
-| `retain_prompt_ends_only` | no | `false` | both | Evict the sliding-window and Mamba states first that only older turns of a conversation needed. See [Hybrid attention and recurrent models](#hybrid-attention-and-recurrent-models). |
+| `retain_prompt_ends_only` | no | `false` | both | Keep what the next turn of a conversation resumes from, and evict the sliding-window and Mamba states first that only older turns needed. See [Hybrid attention and recurrent models](#hybrid-attention-and-recurrent-models). |
 | `store_threshold` | no | `0` | single-tier | Min lookups before a block is offloaded. Values ≥ 2 are rejected by `TieringOffloadingSpec`. |
 | `max_tracker_size` | no | `64000` | single-tier | Max entries in the lookup tracker. |
 | `async_init` | no | `false` | both | Prepare the CPU tier in the background; with Tiering, register P2P and object storage memory after every worker is ready. See [Background initialization](#background-initialization). CUDA and XPU only. |

@@ -145,13 +145,12 @@ class OnComputeStoreHandler(StoreTriggerHandler):
         next_idxs = self._next_stored_chunk_idxs.get(req_status.req.request_id)
         if next_idxs is None:
             return 0
+        start_idx = self._start_idxs(req_status, next_idxs)[config_group_idx]
         # The final SWA tail at finish can start below the stored progress.
         tail_start = final_swa_tail_start_chunk(
             self._config, req_status, config_group_idx
         )
-        if tail_start is None:
-            return next_idxs[config_group_idx]
-        return min(next_idxs[config_group_idx], tail_start)
+        return start_idx if tail_start is None else min(start_idx, tail_start)
 
     def _next_idxs(self, req_status: RequestOffloadState) -> list[int]:
         """The next chunk to offer in each group."""
@@ -177,6 +176,28 @@ class OnComputeStoreHandler(StoreTriggerHandler):
                 ]
             self._next_stored_chunk_idxs[req_id] = next_idxs
         return next_idxs
+
+    def _start_idxs(
+        self, req_status: RequestOffloadState, next_idxs: list[int]
+    ) -> list[int]:
+        """The first chunk to offer in each group.
+
+        With `retain_prompt_ends_only`, a completed request offers its whole
+        prefix once more in the groups that kept their device blocks to the end.
+        What was evicted while it ran is stored again, and the manager skips the
+        rest.
+        """
+        if (
+            not self._config.retain_prompt_ends_only
+            or not req_status.has_completed
+            or req_status.req.request_id in self._draining
+            or req_status.offloading_context.policy != OffloadPolicy.CHUNK_LEVEL
+        ):
+            return next_idxs
+        return [
+            0 if group_config.sliding_window_size_in_chunks is None else next_idx
+            for next_idx, group_config in zip(next_idxs, self._config.kv_group_configs)
+        ]
 
     def _advance_stored_idx(
         self, req_status: RequestOffloadState, num_offloadable_tokens: int
@@ -294,7 +315,7 @@ class OnComputeStoreHandler(StoreTriggerHandler):
             self._config,
             scheduler_output,
             req_status,
-            next_idxs,
+            self._start_idxs(req_status, next_idxs),
         )
         dropped = (
             self._dropped_pending_chunks(req_status, next_idxs, candidates)

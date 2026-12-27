@@ -614,6 +614,20 @@ class OffloadingManager(ABC):
         """
         return
 
+    def hold(self, keys: Sequence[OffloadKey], req_context: ReqContext) -> None:
+        """Do not evict these chunks before the request has finished.
+
+        The call replaces the chunks that the request held before. Keys that
+        are not cached, or that are still being written, are ignored. A manager
+        that evicts nothing ignores the call.
+
+        Args:
+            keys: The keys of the chunks.
+            req_context: Per-request context.
+
+        """
+        return
+
     def on_request_finished(self, req_context: ReqContext) -> None:
         """Called when a request has finished.
 
@@ -1003,8 +1017,9 @@ class OffloadingSpec(ABC):
         self.config = config
         self.extra_config = config.extra_config
         self.replicated_layout: bool = False
-        # When True, the connector demotes the sliding-window and Mamba chunks
-        # that only an earlier turn of a conversation needed.
+        # When True, the connector keeps what the next turn of a conversation
+        # resumes from, and demotes the sliding-window and Mamba chunks that
+        # only an earlier turn needed.
         self.retain_prompt_ends_only: bool = False
         # When True, the worker finishes its setup in the background and the
         # engine serves without offloading until every worker is ready.

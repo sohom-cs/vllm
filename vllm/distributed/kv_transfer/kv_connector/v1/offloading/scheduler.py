@@ -2097,6 +2097,10 @@ class OffloadingConnectorScheduler(OffloadingParent):
         num_locally_computed_tokens = req_status.num_locally_computed_tokens
         if req_status.resumed_at is None:
             req_status.resumed_at = num_locally_computed_tokens + num_external_tokens
+            if self._prompt_ends is not None:
+                resumed_chunks = self._prompt_ends.get_resumed_chunks(req_status)
+                if resumed_chunks:
+                    self.manager.hold(resumed_chunks, req_status.make_req_context())
         if num_external_tokens == 0:
             # Includes sibling-managed loads, whose destinations are unknown here.
             for group_idx, group_blocks in enumerate(blocks.blocks):
@@ -2808,6 +2812,16 @@ class OffloadingConnectorScheduler(OffloadingParent):
         self._manager_results.add(
             self.manager.on_step_end(StepEndContext(transfers=transfers))
         )
+        if self._prompt_ends is not None:
+            for transfer in transfers:
+                req_status = self._req_status[transfer.req_context.req_id]
+                if transfer.trigger is None or req_status.finished_signaled:
+                    continue
+                prompt_end_chunks = self._prompt_ends.get_prompt_end_chunks(
+                    req_status, transfer.keys
+                )
+                if prompt_end_chunks:
+                    self.manager.hold(prompt_end_chunks, transfer.req_context)
         for req_id in done_req_ids:
             self._remove_request(req_id)
 

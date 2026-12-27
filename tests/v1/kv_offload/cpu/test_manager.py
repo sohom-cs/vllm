@@ -1484,6 +1484,58 @@ def test_arc_does_not_adapt_to_demoted_chunks():
     assert not policy.b1 and not policy.b2
 
 
+def test_held_chunk_stays_until_the_request_finishes(retention_policy_name):
+    manager = make_cpu_manager(num_chunks=3, cache_policy=retention_policy_name)
+    held, old, other, missing = to_keys([1, 2, 3, 4])
+    store_independent_keys(manager, [held, old, other])
+    ctx = make_req_context("running")
+
+    manager.hold([held, missing], ctx)
+
+    assert evicted_by_storing(manager, to_keys([10, 11])) == [old, other]
+    assert manager.get_num_available_chunks() == 2
+    manager.on_request_finished(ctx)
+    assert evicted_by_storing(manager, to_keys([12, 13, 14]))[0] == held
+
+
+def test_hold_replaces_what_the_request_held(retention_policy_name):
+    manager = make_cpu_manager(num_chunks=3, cache_policy=retention_policy_name)
+    first, both, second = to_keys([1, 2, 3])
+    store_independent_keys(manager, [first, both, second])
+    ctx, other_ctx = make_req_context("running"), make_req_context("other")
+
+    manager.hold([first, both], ctx)
+    manager.hold([both, second], ctx)
+    manager.hold([second], other_ctx)
+    assert [manager.is_evictable(key) for key in (first, both, second)] == [
+        True,
+        False,
+        False,
+    ]
+
+    manager.hold([], ctx)
+    assert manager.is_evictable(both) and not manager.is_evictable(second)
+    manager.on_request_finished(other_ctx)
+    assert manager.is_evictable(second)
+
+
+def test_hold_skips_a_chunk_that_is_being_written(retention_policy_name):
+    manager = make_cpu_manager(num_chunks=2, cache_policy=retention_policy_name)
+    ready, pending = to_keys([1, 2])
+    store_independent_keys(manager, [ready])
+    ctx, trigger = make_req_context("running"), StoreTrigger.ON_COMPUTE
+    assert manager.prepare_store([pending], [16], ctx, trigger=trigger) is not None
+
+    manager.hold([ready, pending], ctx)
+    manager.complete_store([pending], [16], ctx, trigger=trigger)
+    assert not manager.is_evictable(ready) and manager.is_evictable(pending)
+
+    # A reset drops the chunks, and the finish has nothing left to release.
+    manager.reset_cache()
+    manager.on_request_finished(ctx)
+    assert manager.get_num_available_chunks() == 2
+
+
 def test_store_makes_room_when_every_chunk_is_retained(retention_policy_name):
     manager = make_cpu_manager(num_chunks=2, cache_policy=retention_policy_name)
     old_keys = to_keys([1, 2])

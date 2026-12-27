@@ -14,7 +14,6 @@ from vllm.v1.kv_offload.base import (
     get_offload_block_hash,
     get_offload_group_idx,
 )
-from vllm.v1.request import RequestStatus
 
 # Stored chunks to remember. The oldest are forgotten first, and the eviction
 # policy alone decides about them.
@@ -35,13 +34,16 @@ class _Turn:
 
 
 class PromptEnds:
-    """Finds the window chunks that no later turn of a conversation needs.
+    """Finds the window chunks that the next turn of a conversation needs, and
+    those that no later turn does.
 
     A sliding-window or recurrent group is read only right before the position
     where a request resumes. The next turn resumes where the last one ended, so
-    the window chunks of older turns only take up room. Those of the last turn
-    but one are kept for a retry or an edited message. An end that two requests
-    continued is a shared prefix and is left to the eviction policy.
+    a running request holds the window chunks at the end of its prompt: it has
+    freed their device blocks and could not store them again. The window chunks
+    of older turns only take up room. Those of the last turn but one are kept
+    for a retry or an edited message. An end that two requests continued is a
+    shared prefix and is left to the eviction policy.
     """
 
     def __init__(self, config: SchedulerOffloadConfig):
@@ -65,14 +67,42 @@ class PromptEnds:
             if get_offload_group_idx(key) in self._window_groups:
                 req_status.window_chunks[key] = position
 
+    def get_resumed_chunks(self, req_status: RequestOffloadState) -> list[OffloadKey]:
+        """The chunks that the request resumed from, and that the next turn
+        needs if the request stores none of its own."""
+        end, previous = self._find_previous(req_status)
+        if previous is None:
+            return []
+        return list(self._get_needed(previous.fallback | previous.stored, end))
+
+    def get_prompt_end_chunks(
+        self, req_status: RequestOffloadState, stored_keys: Sequence[OffloadKey]
+    ) -> list[OffloadKey]:
+        """The chunks that a request needs to resume at the end of this prompt.
+
+        Empty if none of the `stored_keys`, which a store has just completed,
+        is among them, or if a group has no chunk there.
+        """
+        prompt_end = req_status.num_offloadable_tokens(req_status.req.num_prompt_tokens)
+        chunks = {
+            key: position
+            for key, position in req_status.window_chunks.items()
+            if position <= prompt_end
+        }
+        if chunks.keys().isdisjoint(stored_keys):
+            return []
+        needed = self._get_needed(chunks, max(chunks.values()))
+        groups = {get_offload_group_idx(key) for key in needed}
+        if needed.keys().isdisjoint(stored_keys) or len(groups) < len(
+            self._window_groups
+        ):
+            return []
+        return list(needed)
+
     def on_request_finished(self, req_status: RequestOffloadState) -> list[OffloadKey]:
         """Track what the request stored, and return the chunks it superseded."""
         request = req_status.req
-        if request.status not in (
-            RequestStatus.FINISHED_STOPPED,
-            RequestStatus.FINISHED_LENGTH_CAPPED,
-            RequestStatus.FINISHED_REPETITION,
-        ):
+        if not req_status.has_completed:
             return []
 
         end, previous = self._find_previous(req_status)

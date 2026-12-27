@@ -136,6 +136,8 @@ class CPUOffloadingManager(OffloadingManager):
         # Ready chunks each request's commit_hits holds until its load, by
         # req_id. Only a request that holds a pin has an entry.
         self._commit_pins: dict[str, set[OffloadKey]] = {}
+        # req_id -> the chunks it holds until it finishes.
+        self._held_chunks: dict[str, set[OffloadKey]] = {}
         self._chunk_stats = OffloadingConnectorStats()
 
         self._retention = RetentionLeases(self._policy, default_retention_ttl_s)
@@ -791,6 +793,7 @@ class CPUOffloadingManager(OffloadingManager):
         # A commit that never reached prepare_load (an abort, say) is released
         # here.
         self._release_commit_pins(req_context.req_id)
+        self.hold((), req_context)
         state = self._finalize_request_access(req_context)
         if state is None:
             self._retention.on_request_finished(req_context, ())
@@ -805,6 +808,22 @@ class CPUOffloadingManager(OffloadingManager):
             # An expired lease keeps no key, even before on_schedule_end sweeps it.
             self._retention.sweep_expired()
             self._invalidate(stored_chunks.items())
+
+    @override
+    def hold(self, keys: Sequence[OffloadKey], req_context: ReqContext) -> None:
+        req_id = req_context.req_id
+        held = self._held_chunks.pop(req_id, set())
+        ready: set[OffloadKey] = set()
+        for key in keys:
+            chunk = self._get_hit_chunk(key)
+            if chunk is None or not chunk.is_ready or key in ready:
+                continue
+            if key not in held:
+                self._pin(key, chunk)
+            ready.add(key)
+        self._drop_refs(held - ready)
+        if ready:
+            self._held_chunks[req_id] = ready
 
     @override
     def demote(self, keys: Sequence[OffloadKey]) -> None:
@@ -868,6 +887,7 @@ class CPUOffloadingManager(OffloadingManager):
         }
         self._finished_req_ids.clear()
         self._commit_pins.clear()
+        self._held_chunks.clear()
         self._retention.reset_cache()
         self._num_evictable_cache_chunks = 0
         self._num_write_pending_chunks = 0
