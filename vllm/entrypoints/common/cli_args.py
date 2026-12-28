@@ -323,6 +323,12 @@ class FrontendArgs(BaseFrontendArgs):
     Off by default. Examples:
     `'{"s3_allowed_uri_prefix": "s3://bucket/prefix"}'` or
     `'{"azure_allowed_uri_prefix": "az://container/prefix"}'`."""
+    enable_cache_control_retention: bool = False
+    """If set to True, a `cache_control` mark on the last user message of a
+    `/v1/messages` request keeps the request's KV in the CPU offload tier for its
+    session and for the mark's `ttl`, like a `cpu.retain` KV hint. Only the Rust
+    frontend reads the mark, so this makes `vllm serve` choose it; not available
+    with `VLLM_USE_RUST_FRONTEND=0`."""
     grpc_port: int | None = None
     """Enable the Rust frontend's additional gRPC Inference and Control services
     on this port, which makes `vllm serve` choose the Rust frontend; not available
@@ -619,6 +625,14 @@ def validate_parsed_serve_args(args: argparse.Namespace):
         )
 
     validate_grpc_port_arg(args)
+    if (
+        getattr(args, "enable_cache_control_retention", False)
+        and envs.VLLM_USE_RUST_FRONTEND is False
+    ):
+        raise ValueError(
+            "--enable-cache-control-retention requires the Rust frontend; "
+            "unset VLLM_USE_RUST_FRONTEND=0"
+        )
     validate_reasoning_effort_map(getattr(args, "reasoning_effort_map", None))
 
     # Enable auto tool needs a tool call parser to be valid

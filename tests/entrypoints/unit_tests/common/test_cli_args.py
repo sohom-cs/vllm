@@ -218,6 +218,15 @@ def test_rust_grpc_port_accepts_auto(vllm_parser, monkeypatch):
     validate_parsed_serve_args(args)
 
 
+def test_cache_control_retention_needs_the_rust_frontend(vllm_parser, monkeypatch):
+    args = vllm_parser.parse_args(["serve", "--enable-cache-control-retention"])
+    monkeypatch.setenv("VLLM_USE_RUST_FRONTEND", "auto")
+    validate_parsed_serve_args(args)
+    monkeypatch.setenv("VLLM_USE_RUST_FRONTEND", "0")
+    with pytest.raises(ValueError, match="requires the Rust frontend"):
+        validate_parsed_serve_args(args)
+
+
 @pytest.mark.parametrize(
     "rust_enabled, extra_args, port",
     [

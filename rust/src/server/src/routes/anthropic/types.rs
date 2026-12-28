@@ -134,13 +134,11 @@ pub(super) enum TextBlock {
 pub(super) enum SystemBlock {
     Text {
         text: String,
-        #[expect(dead_code, reason = "Prefix caching is automatic")]
-        cache_control: Option<IgnoredAny>,
+        cache_control: Option<Value>,
     },
     ToolAddition {
         tool: AddedTool,
-        #[expect(dead_code, reason = "Prefix caching is automatic")]
-        cache_control: Option<IgnoredAny>,
+        cache_control: Option<Value>,
     },
 }
 
@@ -156,13 +154,16 @@ pub(super) enum AddedTool {
 pub(super) enum UserInputBlock {
     Text {
         text: String,
+        cache_control: Option<Value>,
     },
     Image {
         source: ImageSource,
+        cache_control: Option<Value>,
     },
     ToolResult {
         tool_use_id: String,
         content: Option<ToolResultContent>,
+        cache_control: Option<Value>,
     },
 }
 

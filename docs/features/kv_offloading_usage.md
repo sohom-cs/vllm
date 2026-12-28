@@ -280,6 +280,8 @@ kv_hints = KvHintsEnvelope(
 
 `vllm:kv_offload_cpu_cache_retained_perc` reports the share of the tier that live leases hold (see [CPU cache occupancy metrics](#cpu-cache-occupancy-metrics)).
 
+`vllm serve --enable-cache-control-retention` (off by default, Rust frontend only) turns the `cache_control` mark of a `/v1/messages` request into one `cpu.retain`. The mark has to be in the last user message, or in a system message after it: `cpu.retain` covers everything the request stored or reused, so a mark on `tools`, `system` or an earlier turn alone sends nothing. `ttl_s` is 3600 for `"ttl": "1h"` and 300 otherwise. The lease is the request's session, from the `X-Session-ID` header or `session_id` in `vllm_xargs`, or else from the `X-Claude-Code-Session-Id` header of Claude Code, whose subagents share it. Without a session the hint counts as `rejected`. When many sessions send marks, less of the tier is left for those that send none.
+
 ## CPU cache occupancy metrics
 
 The CPU tier publishes five gauges, and they answer different questions. The `usage` family counts chunks that an unfinished transfer pins, so it drops back to 0.0 once the tier is full of KV that nobody is reading. The resident family counts what the pool holds at all. The retained gauge counts the part of it that a `cpu.retain` lease keeps out of eviction.

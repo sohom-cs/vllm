@@ -104,6 +104,9 @@ pub struct ApiServerOptions {
     /// `stream_options` with `include_usage` and `continuous_usage_stats`
     /// (`--enable-force-include-usage`).
     pub force_include_usage: bool,
+    /// Keep the CPU-offloaded KV of a Messages request whose last user message
+    /// carries a `cache_control` mark (`--enable-cache-control-retention`).
+    pub cache_control_retention: bool,
     /// When `true`, set `X-Request-Id` on every HTTP response.
     pub enable_request_id_headers: bool,
     /// When `true`, log every error response at ERROR (`--log-error-stack`).

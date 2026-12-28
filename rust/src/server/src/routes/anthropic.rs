@@ -15,8 +15,8 @@ use axum::response::{IntoResponse, Response};
 use tracing::Instrument as _;
 use vllm_chat::ChatTokenUsage;
 
-use self::convert::prepare_chat_request;
 pub(super) use self::convert::prepare_messages_request;
+use self::convert::{prepare_chat_request, retain_hint};
 use self::response::{AnthropicError, convert_output_blocks, convert_usage, stop_delta};
 pub(super) use self::types::MessagesRequest;
 use self::types::{
@@ -27,7 +27,9 @@ use crate::error::{ApiError, chat_request_error, text_request_error};
 use crate::routes::openai::utils::validate_max_output_tokens;
 use crate::routes::output_log::{LoggedOutput, assistant_output_text};
 use crate::state::AppState;
-use crate::utils::{InstrumentStreamExt as _, Json, resolve_request_context, sse_response};
+use crate::utils::{
+    InstrumentStreamExt as _, Json, header_value, resolve_request_context, sse_response,
+};
 
 pub(super) async fn count_tokens(
     State(state): State<Arc<AppState>>,
@@ -69,7 +71,12 @@ pub(super) async fn messages(
         .await;
     let options = state.api_server_options;
     let ctx = resolve_request_context(&headers, "msg_", None)?;
-    let request = prepare_messages_request(body, &model_resolution, ctx)?;
+    let retain_ttl_s = options.cache_control_retention.then(|| body.input.cache_ttl_s()).flatten();
+    let mut request = prepare_messages_request(body, &model_resolution, ctx)?;
+    if let Some(ttl_s) = retain_ttl_s {
+        let session = header_value(&headers, "X-Claude-Code-Session-Id")?;
+        request.kv_hints = Some(retain_hint(&request, session, ttl_s));
+    }
     validate_max_output_tokens(
         "max_tokens",
         request.sampling_params.max_tokens,

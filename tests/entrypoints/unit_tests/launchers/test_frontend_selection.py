@@ -178,6 +178,13 @@ def stub(monkeypatch):
         ),
         (
             "auto",
+            ["--enable-cache-control-retention"],
+            TEXT,
+            "unreached",
+            FrontendDecision("rust", "required", "enable-cache-control-retention"),
+        ),
+        (
+            "auto",
             [],
             RUST_ONLY,
             "unreached",

@@ -300,6 +300,124 @@ async fn messages_forwards_watermarking_and_custom_args_to_engine() {
     engine_task.await.unwrap();
 }
 
+/// With the flag, a mark in the last turn reaches the engine as one
+/// `cpu.retain`. A mark that covers only a part of the prompt sends nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn messages_cache_control_in_the_last_turn_retains_the_request() {
+    let marked = |mark| json!([{"type": "text", "text": "Hi", "cache_control": mark}]);
+    let last = |mark| json!({"messages": [{"role": "user", "content": marked(mark)}]});
+    let tool_result = json!({"messages": [
+        {"role": "assistant", "content": [{"type": "tool_use", "id": "t", "name": "f", "input": {}}]},
+        {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "t", "content": "ok",
+             "cache_control": {"type": "ephemeral", "ttl": "1h"}},
+            {"type": "text", "text": "Go."}]},
+    ]});
+    // Claude Code marks the user message when a gateway refuses a marked system one.
+    let system_after = json!({"messages": [
+        {"role": "user", "content": marked(json!({"type": "ephemeral"}))},
+        {"role": "system", "content": "Now."},
+    ]});
+    let partial = json!({
+        "system": marked(json!({"type": "ephemeral"})),
+        "tools": [{"name": "f", "input_schema": {}, "cache_control": {"type": "ephemeral"}}],
+        "tool_choice": {"type": "none"},
+        "messages": [{"role": "user", "content": marked(json!({"type": "ephemeral"}))},
+            {"role": "assistant", "content": "Yes?"}, {"role": "user", "content": "Go."}],
+    });
+    let five = json!({"type": "ephemeral"});
+    let hour = json!({"type": "ephemeral", "ttl": "1h"});
+    let claude = ("X-Claude-Code-Session-Id", "claude");
+    for (on, body, headers, expected) in [
+        (
+            true,
+            last(five.clone()),
+            vec![claude],
+            Some(json!({"lease_id": "claude", "ttl_s": 300})),
+        ),
+        (
+            true,
+            tool_result,
+            vec![claude],
+            Some(json!({"lease_id": "claude", "ttl_s": 3600})),
+        ),
+        // The engine takes the session of the request, or counts a rejected hint.
+        (
+            true,
+            last(hour),
+            vec![("X-Session-ID", "s"), claude],
+            Some(json!({"ttl_s": 3600})),
+        ),
+        (
+            true,
+            last(five.clone()),
+            vec![],
+            Some(json!({"ttl_s": 300})),
+        ),
+        (
+            true,
+            system_after,
+            vec![claude],
+            Some(json!({"lease_id": "claude", "ttl_s": 300})),
+        ),
+        (true, partial, vec![claude], None),
+        (true, last(json!(null)), vec![claude], None),
+        (false, last(five), vec![claude], None),
+    ] {
+        let mut request = messages_request();
+        request.as_object_mut().unwrap().extend(body.as_object().unwrap().clone());
+        let (state, engine_task) = test_admin_state_with_backend_and_engine_script(
+            default_ready_response(),
+            Arc::new(FakeChatBackend::new()),
+            |state| {
+                state.with_api_server_options(ApiServerOptions {
+                    cache_control_retention: on,
+                    ..Default::default()
+                })
+            },
+            move |dealer, push| {
+                boxed_test_future(async move {
+                    let add = recv_engine_message(dealer).await;
+                    let request = decode_add_request(&add);
+                    let sent = request.kv_hints.as_ref().map(|hints| {
+                        let [action] = hints.actions.as_slice() else {
+                            panic!("expected one action");
+                        };
+                        assert_eq!(action.action_type, "cpu.retain");
+                        json!(action.payload)
+                    });
+                    assert_eq!(sent, expected);
+                    let output = request_output(
+                        &request.request_id,
+                        token_ids("a"),
+                        Some(EngineCoreFinishReason::Length),
+                    );
+                    let outputs = RequestBatchOutputs {
+                        outputs: vec![output],
+                        ..Default::default()
+                    };
+                    send_outputs(push, outputs.into()).await;
+                })
+            },
+        )
+        .await;
+        let mut app = build_router(state);
+        let mut call = Request::builder()
+            .method("POST")
+            .uri("/v1/messages")
+            .header("content-type", "application/json");
+        for (name, value) in headers {
+            call = call.header(name, value);
+        }
+        let response = app.call(call.body(Body::from(request.to_string())).unwrap()).await.unwrap();
+        let status = response.status();
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        engine_task.finish().await;
+    }
+}
+
 /// A P/D prefill leg as proxies send it: `max_tokens` 1 under the thinking
 /// budget, transfer params forwarded to the engine, and the engine's KV
 /// params returned for the decode leg.

@@ -114,6 +114,8 @@ def requires_rust(args: argparse.Namespace, facts: ModelFacts) -> str | None:
     """An input only the Rust frontend implements."""
     if getattr(args, "grpc_port", None) is not None:
         return "grpc-port"
+    if getattr(args, "enable_cache_control_retention", False):
+        return "enable-cache-control-retention"
     if facts.requires_rust_frontend:
         return "rust-only-model"
     return None

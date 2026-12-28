@@ -494,6 +494,7 @@ fn serve_args_forward_python_flags_with_separator() {
                         enable_prompt_tokens_details: false,
                         enable_per_request_metrics: false,
                         enable_force_include_usage: false,
+                        enable_cache_control_retention: false,
                         enable_request_id_headers: false,
                         log_error_stack: None,
                         enable_scale_out: None,
@@ -1978,6 +1979,23 @@ fn serve_passes_enable_force_include_usage_into_config() {
     };
     let config = args.to_server_config();
     assert!(config.api_server_options.force_include_usage);
+}
+
+#[test]
+fn cache_control_retention_is_off_unless_the_flag_is_given() {
+    for (flags, on) in [
+        (vec![], false),
+        (vec!["--enable-cache-control-retention"], true),
+    ] {
+        let argv = ["vllm-rs", "serve", "Qwen/Qwen3-0.6B"].into_iter().chain(flags);
+        let Command::Serve(args) = Cli::try_parse_from(argv).unwrap().command else {
+            panic!("expected serve args");
+        };
+        assert_eq!(
+            args.to_server_config().api_server_options.cache_control_retention,
+            on
+        );
+    }
 }
 
 #[test]
@@ -4555,6 +4573,7 @@ fn serve_args_accept_handshake_aliases() {
                         enable_prompt_tokens_details: false,
                         enable_per_request_metrics: false,
                         enable_force_include_usage: false,
+                        enable_cache_control_retention: false,
                         enable_request_id_headers: false,
                         log_error_stack: None,
                         enable_scale_out: None,
@@ -4944,6 +4963,7 @@ fn serve_frontend_config_uses_dp_address_as_advertised_host() {
                     default_return_tokens_as_token_ids: false,
                     enable_per_request_metrics: false,
                     force_include_usage: false,
+                    cache_control_retention: false,
                     enable_request_id_headers: false,
                     log_error_stack: false,
                     enable_scale_out: false,
@@ -5112,6 +5132,7 @@ fn serve_frontend_config_keeps_tcp_transport_for_non_local_only_topology() {
                     default_return_tokens_as_token_ids: false,
                     enable_per_request_metrics: false,
                     force_include_usage: false,
+                    cache_control_retention: false,
                     enable_request_id_headers: false,
                     log_error_stack: false,
                     enable_scale_out: false,
@@ -5386,6 +5407,7 @@ fn frontend_config_uses_external_coordinator_when_coordinator_address_is_present
                     default_return_tokens_as_token_ids: false,
                     enable_per_request_metrics: false,
                     force_include_usage: false,
+                    cache_control_retention: false,
                     enable_request_id_headers: false,
                     log_error_stack: false,
                     enable_scale_out: false,

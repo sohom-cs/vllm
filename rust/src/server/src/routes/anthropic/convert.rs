@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use std::collections::BTreeMap;
+
 use serde_json::{Value, json};
 use thiserror_ext::AsReport as _;
 use vllm_chat::{
@@ -8,6 +10,7 @@ use vllm_chat::{
     ChatContentPart, ChatMessage, ChatOptions, ChatRequest, ChatTool, ChatToolChoice, EffortValue,
     GenerationPromptMode, ResolvedToolContext, SamplingParams,
 };
+use vllm_engine_core_client::protocol::kv_hints::{KvHintAction, KvHintsEnvelope};
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputsParams;
 
 use super::types::{
@@ -149,6 +152,7 @@ pub(super) fn prepare_chat_request(
         add_special_tokens: false,
         data_parallel_rank: request_context.data_parallel_rank,
         session_id: request_context.session_id,
+        kv_hints: None,
         lora_request: model.lora_request.clone(),
         return_prompt_text: false,
         attach_logprobs_to_blocks: false,
@@ -222,7 +226,65 @@ fn resolve_tool_context(
         .map_err(|error| chat_request_error("invalid Messages tools", error))
 }
 
+/// Ask the CPU offload tier to keep the KV of `request` for `ttl_s` seconds. The
+/// lease is the request's session, or else the one Claude Code names in its header.
+pub(super) fn retain_hint(
+    request: &ChatRequest,
+    claude_code_session: Option<String>,
+    ttl_s: u32,
+) -> KvHintsEnvelope {
+    let mut payload = BTreeMap::from([("ttl_s".to_owned(), json!(ttl_s))]);
+    // Without a `lease_id`, the engine takes the request's `session_id`.
+    if request.session_id.is_none()
+        && let Some(session) = claude_code_session
+    {
+        payload.insert("lease_id".to_owned(), json!(session));
+    }
+    KvHintsEnvelope {
+        protocol_version: "0.1".to_owned(),
+        message_id: request.request_id.clone(),
+        actions: vec![KvHintAction {
+            action_id: "cache_control".to_owned(),
+            action_type: "cpu.retain".to_owned(),
+            action_version: "1.0".to_owned(),
+            payload,
+        }],
+    }
+}
+
 impl MessagesInput {
+    /// Seconds that a `cache_control` mark asks to keep the whole prompt: the
+    /// last mark in the last user message or in a system message after it.
+    /// `cpu.retain` covers a whole request, so a mark on `tools`, `system` or an
+    /// earlier turn alone gives `None`.
+    pub(super) fn cache_ttl_s(&self) -> Option<u32> {
+        for message in self.messages.iter().rev() {
+            let mark = match message {
+                InputMessage::User {
+                    content: UserContent::Blocks(blocks),
+                } => blocks.iter().rev().find_map(|block| match block {
+                    UserInputBlock::Text { cache_control, .. }
+                    | UserInputBlock::Image { cache_control, .. }
+                    | UserInputBlock::ToolResult { cache_control, .. } => cache_control.as_ref(),
+                }),
+                InputMessage::System {
+                    content: SystemContent::Blocks(blocks),
+                } => blocks.iter().rev().find_map(|block| match block {
+                    SystemBlock::Text { cache_control, .. }
+                    | SystemBlock::ToolAddition { cache_control, .. } => cache_control.as_ref(),
+                }),
+                _ => None,
+            };
+            if let Some(mark) = mark {
+                return Some(if mark["ttl"] == "1h" { 3600 } else { 300 });
+            }
+            if !matches!(message, InputMessage::System { .. }) {
+                break;
+            }
+        }
+        None
+    }
+
     fn strip_system_billing_headers(&mut self) {
         if let Some(system_content) = &mut self.system {
             system_content.strip_billing_headers();
@@ -302,14 +364,15 @@ fn append_user_blocks(messages: &mut Vec<ChatMessage>, blocks: Vec<UserInputBloc
     let mut parts = Vec::new();
     for block in blocks {
         match block {
-            UserInputBlock::Text { text } if !text.is_empty() => {
+            UserInputBlock::Text { text, .. } if !text.is_empty() => {
                 parts.push(ChatContentPart::text(text));
             }
             UserInputBlock::Text { .. } => {}
-            UserInputBlock::Image { source } => parts.push(source.into_part()),
+            UserInputBlock::Image { source, .. } => parts.push(source.into_part()),
             UserInputBlock::ToolResult {
                 tool_use_id,
                 content,
+                ..
             } => {
                 if !parts.is_empty() {
                     messages.push(ChatMessage::user(parts_to_content(std::mem::take(
