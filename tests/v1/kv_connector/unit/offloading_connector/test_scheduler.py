@@ -3846,6 +3846,62 @@ def test_waiting_cpu_hit_is_not_pinned(secondary_tiers, tmp_path, monkeypatch):
         scheduler.shutdown()
 
 
+def test_store_does_not_evict_a_waiting_cpu_hit(tmp_path, monkeypatch):
+    """The hit of a request that waits for GPU blocks outlives the stores of
+    the same step. They evict other chunks, although the hit is the oldest."""
+    monkeypatch.setattr(
+        "vllm.v1.kv_offload.cpu.shared_offload_region.SHM_PATH", str(tmp_path)
+    )
+    model = tmp_path / "model"
+    OPTConfig(architectures=["OPTForCausalLM"]).save_pretrained(model)
+    scheduler, manager = _make_tiering_engine_scheduler(
+        [], num_blocks=12, model=str(model)
+    )
+
+    def fill(req_id: str, keys: list[OffloadKey]) -> list[int]:
+        writer, trigger = ReqContext(req_id), StoreTrigger.ON_COMPUTE
+        positions = [4 * (i + 1) for i in range(len(keys))]
+        manager.on_new_request(writer)
+        stored = manager.prepare_store(keys, positions, writer, trigger=trigger)
+        assert stored is not None and isinstance(stored.store_spec, CPULoadStoreSpec)
+        manager.complete_store(keys, positions, writer, trigger=trigger)
+        manager.on_request_finished(writer)
+        return stored.store_spec.chunk_ids.tolist()
+
+    try:
+        reader = create_request(request_id=2, num_tokens=17, block_size=4)
+        hit = [make_offload_key(h, 0) for h in reader.block_hashes]
+        hit_chunk_ids = fill("hit", hit)
+        fill("filler", [make_offload_key(bytes([i]), 0) for i in range(12)])
+        assert manager.primary_tier._get_num_free_chunks() == 0
+
+        # Takes 9 of the 11 GPU blocks and stores all of them in its first step.
+        blocker = create_request(request_id=1, num_tokens=36, block_size=4)
+        scheduler.add_request(blocker)
+        scheduler.add_request(reader)
+        output = scheduler.schedule()
+        assert reader.status is RequestStatus.WAITING
+        meta = output.kv_connector_metadata
+        assert isinstance(meta, OffloadingConnectorMetadata)
+        ((job_id, job),) = meta.store_jobs.items()
+        assert isinstance(job.dst_spec, CPULoadStoreSpec)
+        assert len(job.dst_spec.chunk_ids) == 9
+        assert set(job.dst_spec.chunk_ids.tolist()).isdisjoint(hit_chunk_ids)
+        # The pins last for this step only.
+        assert all(manager.primary_tier.is_evictable(key) for key in hit)
+
+        scheduler.update_from_output(output, create_model_runner_output([blocker]))
+        scheduler.finish_requests(blocker.request_id, RequestStatus.FINISHED_ABORTED)
+        output = scheduler.schedule()
+        meta = output.kv_connector_metadata
+        assert isinstance(meta, OffloadingConnectorMetadata)
+        ((_, job),) = meta.load_jobs.items()
+        assert isinstance(job.src_spec, CPULoadStoreSpec)
+        assert job.src_spec.chunk_ids.tolist() == hit_chunk_ids
+    finally:
+        scheduler.shutdown()
+
+
 def test_waiting_secondary_hit_is_promoted_then_not_pinned(tmp_path, monkeypatch):
     """A hit held only by the secondary tier is committed while the free GPU
     blocks cannot hold it, so it is promoted as the request waits. Once it is

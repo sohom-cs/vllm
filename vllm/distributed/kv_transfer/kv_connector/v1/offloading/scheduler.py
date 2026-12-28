@@ -255,6 +255,7 @@ class _StoreJobSink:
     ) -> PrepareStoreOutput | None:
         scheduler = self._scheduler
         manager = scheduler.manager
+        scheduler._commit_waiting_hits()
         scheduler._report_request_keys(scheduler._req_status[req_context.req_id])
         if drain:
             return manager.prepare_store(
@@ -415,6 +416,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
         # A scheduled forward, including a same-step sync load, also adds
         # every post-prefix block in its block table, including MTP reservations.
         self._current_batch_write_candidate_block_ids: set[int] = set()
+        # Readable hits that _plan_load() returned uncommitted, by request.
+        self._current_batch_waiting_hits: dict[ReqId, KeyBatch] = {}
         # if GPU prefix caching is enabled,
         # Track loaded chunks to avoid redundant loads.
         self._chunks_being_loaded: set[OffloadKey] | None = (
@@ -1667,8 +1670,9 @@ class OffloadingConnectorScheduler(OffloadingParent):
         pending, and 0 if nothing can be committed. A readable hit whose
         full-attention blocks exceed `num_free_gpu_blocks` is returned
         uncommitted: its GPU allocation fails, so the request keeps its place
-        without pinning. An unreadable one is committed, so its promotion
-        starts while the request waits.
+        without pinning. Only a store pins it, see `_commit_waiting_hits`. An
+        unreadable one is committed, so its promotion starts while the request
+        waits.
         """
         inputs = req_status.load_plan_inputs(max_num_new_tokens)
         plan = req_status.committed_plan
@@ -1691,14 +1695,31 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 for group in self.config.kv_group_configs
                 if issubclass(group.manager_cls, FullAttentionManager)
             )
-            if min_new_blocks > num_free_gpu_blocks and probe.readable_keys.issuperset(
-                self._keys_to_commit(req_status, end).keys
-            ):
-                self._release_plan(req_status)
-                return num_hit_tokens
+            if min_new_blocks > num_free_gpu_blocks:
+                hit = self._keys_to_commit(req_status, end)
+                if probe.readable_keys.issuperset(hit.keys):
+                    self._release_plan(req_status)
+                    self._current_batch_waiting_hits[req_status.req.request_id] = hit
+                    return num_hit_tokens
         return self._commit_load(
             req_status, num_hit_tokens, max_num_new_tokens, probe, inputs
         )
+
+    def _commit_waiting_hits(self) -> None:
+        """Commit the hits `_plan_load` returned uncommitted in this step.
+
+        Called before a store, which could evict them. The manager releases the
+        pins at the end of the step.
+        """
+        hits, self._current_batch_waiting_hits = self._current_batch_waiting_hits, {}
+        for req_id, (keys, positions) in hits.items():
+            req_status = self._req_status[req_id]
+            self._report_request_keys(req_status)
+            committed = self.manager.commit_hits(
+                keys, positions, req_status.make_req_context()
+            )
+            if committed is not None:
+                req_status.load_sources = dict(committed.sources)
 
     def _recommit_pending_plan(
         self, req_status: RequestOffloadState, plan: CommittedLoadPlan
@@ -2088,6 +2109,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
         self, request: Request, blocks: KVCacheBlocks, num_external_tokens: int
     ):
         req_status = self._req_status[request.request_id]
+        # Scheduled after all, e.g. with a sibling connector's hit.
+        self._current_batch_waiting_hits.pop(request.request_id, None)
         num_locally_computed_tokens = req_status.num_locally_computed_tokens
         if num_external_tokens == 0:
             # Includes sibling-managed loads, whose destinations are unknown here.
@@ -2598,6 +2621,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         self._current_batch_sync_load_bytes = 0
         self._current_batch_jobs_to_flush = set()
         self._current_batch_write_candidate_block_ids = set()
+        self._current_batch_waiting_hits = {}
 
         # Last manager call of schedule(), after every prepare_store and
         # on_request_finished above. on_schedule_end is documented as running at
