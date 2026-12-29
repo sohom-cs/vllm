@@ -17,7 +17,12 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from tests.v1.core.utils import full_layer, new_kv_cache_group, sliding_window_layer
+from tests.v1.core.utils import (
+    full_layer,
+    mamba_layer,
+    new_kv_cache_group,
+    sliding_window_layer,
+)
 from tests.v1.kv_connector.unit.offloading_connector.utils import (
     create_worker_offload_region,
 )
@@ -42,6 +47,7 @@ from vllm.platforms import current_platform
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
+    MambaSpec,
 )
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.kv_offload.tiering.example.manager import ExampleSecondaryTierManager
@@ -88,6 +94,13 @@ def _groups(layout):
         "full/swa3": lambda: [
             full_layer(AttentionSpec(**kw)),
             sliding_window_layer(AttentionSpec(**kw), sliding_window=3 * BS),
+        ],
+        "full/mamba": lambda: [
+            full_layer(AttentionSpec(**kw)),
+            mamba_layer(
+                MambaSpec(block_size=BS, shapes=((1, 1),), dtypes=(torch.float32,)),
+                enable_prefix_caching=True,
+            ),
         ],
     }[layout]()
     return [new_kv_cache_group([f"layer{i}"], s) for i, s in enumerate(specs)]
@@ -139,7 +152,23 @@ def _serve(scheduler, prompt_chunks):
     return hit
 
 
-def _run(layout, prompt_chunks, expected_hit_tokens, resend=False):
+def _evict_mamba_states(scheduler, prompt_chunks):
+    """Drop the prompt's states from the GPU cache, but not its attention blocks."""
+    num_tokens = prompt_chunks * BS + 1
+    request = create_request(
+        num_tokens=num_tokens, common_prefix_len=num_tokens, block_size=BS
+    )
+    pool = scheduler.kv_cache_manager.block_pool
+    states = {
+        block.block_id
+        for block_hash in request.block_hashes
+        for block in pool.get_cached_block(block_hash, [1]) or ()
+    }
+    assert states
+    pool.evict_blocks(states)
+
+
+def _run(layout, prompt_chunks, expected_hit_tokens, resend=False, evict_states=False):
     mixed = layout == "full/full8"
     vllm_config = create_vllm_config(
         block_size=2 * BS if mixed else BS,
@@ -183,6 +212,13 @@ def _run(layout, prompt_chunks, expected_hit_tokens, resend=False):
                 secondary.chunks = {}
                 assert _serve(scheduler, prompt_chunks) == 0
                 assert scheduler.reset_prefix_cache()
+            if evict_states:
+                secondary.chunks = {}
+                assert _serve(scheduler, prompt_chunks) == 0
+                _evict_mamba_states(scheduler, prompt_chunks)
+                # From here on only the secondary tier holds the prompt.
+                manager.primary_tier.reset_cache()
+                secondary.chunks = _HoldsEverything()
             assert _serve(scheduler, prompt_chunks) == expected_hit_tokens
         finally:
             scheduler.shutdown()
@@ -241,3 +277,20 @@ def test_promoted_hit_reports_its_secondary_tier():
     ):
         _run("full", 8, 32)
     assert reported[-1] == {CacheHitSource.DISK: 32}
+
+
+def test_divergent_hybrid_hit_waits_for_a_secondary_tier():
+    """The local attention hit is deeper than the local Mamba state, and only the
+    secondary tier holds the boundary. A promotion is submitted at the end of the
+    step that commits it, so the plan has to outlive that step."""
+    submit_load = ExampleSecondaryTierManager.submit_load
+    promoted = []
+
+    def record_load(self, job_metadata):
+        submit_load(self, job_metadata)
+        promoted.extend(job_metadata.keys)
+
+    with patch.object(ExampleSecondaryTierManager, "submit_load", record_load):
+        _run("full/mamba", 8, 32, evict_states=True)
+    # One attention chunk and one state, instead of the whole prefix.
+    assert len(promoted) == 2
