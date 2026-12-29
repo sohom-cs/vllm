@@ -89,8 +89,17 @@ class OnComputeStoreHandler(StoreTriggerHandler):
         # checkpointed up to the hit, so it must still be offered.
         if req_status.offloading_context.policy != OffloadPolicy.CHUNK_LEVEL:
             return
+        # Past the complete hit, only full-attention chunks are stored already.
+        hit_end = (
+            req_status.num_locally_computed_tokens + req_status.num_offload_hit_tokens
+        )
         self._next_stored_chunk_idxs[req_status.req.request_id] = [
-            num_cached_tokens // group_config.tokens_per_chunk
+            (
+                num_cached_tokens
+                if group_config.sliding_window_size_in_chunks is None
+                else min(num_cached_tokens, hit_end)
+            )
+            // group_config.tokens_per_chunk
             for group_config in self._config.kv_group_configs
         ]
 

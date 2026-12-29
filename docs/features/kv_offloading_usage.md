@@ -25,9 +25,9 @@ flowchart LR
 
 ## Loading a prefix from CPU and another connector
 
-`OffloadingConnector` can share a load with another range-capable connector
-when it covers all KV cache groups and each uses `FullAttentionManager`.
-This includes both `CPUOffloadingSpec` and `TieringOffloadingSpec`. Enable
+`OffloadingConnector` can share a load with another range-capable connector,
+also for hybrid models with sliding windows or recurrent state. This includes
+both `CPUOffloadingSpec` and `TieringOffloadingSpec`. Enable
 [piecewise prefix loading](disagg_prefill.md#piecewise-prefix-loading-with-multiconnector)
 by setting `"load_policy": "range_aware"` in the parent `MultiConnector`'s
 `kv_connector_extra_config`. List `OffloadingConnector` first to prefer the CPU
@@ -37,6 +37,11 @@ For example, suppose the GPU already holds blocks 0–1, the CPU cache covers
 blocks 0–7, and the next connector can supply blocks 0–9. The CPU restores
 blocks 2–7 and the next connector loads blocks 8–9. Both transfers use the
 same GPU block table. With asynchronous loads, decoding waits for both.
+
+A sliding window or a recurrent state is restored whole, at the end of the loaded
+prefix, by the first connector that has it there. In the example, the next connector
+restores it at block 9 and the CPU loads full-attention blocks only. For this, the CPU
+does not need a window or state of its own.
 
 Both connectors must support range loading and agree on synchronous or
 asynchronous loading. Leave `sync_load_budget_bytes` at its default of `0`

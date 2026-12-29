@@ -506,6 +506,9 @@ class RequestOffloadState:
     # 0 when lookup missed (e.g. when this connector cannot read the
     # producer's tier) or Core refused the hit.
     num_offload_hit_tokens: int = 0
+    # The same for the full-attention groups alone, for a range load whose
+    # windows or states another connector restores.
+    num_full_attention_hit_tokens: int = 0
     # In-flight job IDs. Per the connector's invariant, at any given time
     # this contains either a single load job, or one or more store jobs.
     transfer_jobs: set[int] = field(default_factory=set)

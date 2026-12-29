@@ -19,7 +19,10 @@ from typing import Any, NamedTuple
 from vllm.config import VllmConfig
 from vllm.distributed.kv_events import KVCacheEvent
 from vllm.distributed.kv_transfer.kv_connector.utils import yield_req_data
-from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
+from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+    KVConnectorMetadata,
+    KVLoadRange,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     CachedBlockIds,
     OffloadingConnectorMetadata,
@@ -64,6 +67,7 @@ from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
     MambaManager,
+    SlidingWindowManager,
 )
 from vllm.v1.kv_cache_interface import KVCacheConfig, get_reusable_prefix_length
 from vllm.v1.kv_offload.base import (
@@ -388,6 +392,21 @@ class OffloadingConnectorScheduler(OffloadingParent):
         )
         self._mamba_align_size: int | None = resolve_mamba_align_size(
             spec, kv_cache_config
+        )
+        managers = {g.group_idx: g.manager_cls for g in self.config.kv_group_configs}
+        # Another connector can restore a window that is not offloaded.
+        self.supports_load_range: bool = all(
+            cls in (FullAttentionManager, SlidingWindowManager, MambaManager)
+            for cls in managers.values()
+        ) and all(
+            i in managers or not issubclass(g.manager_cls, FullAttentionManager)
+            for i, g in enumerate(kv_cache_config.kv_cache_groups)
+        )
+        # Set by a range-aware MultiConnector.
+        self._offers_full_attention = (
+            bool(spec.extra_config.get("range_aware_load"))
+            and self.supports_load_range
+            and bool(self._full_attention_groups and self._sliding_window_groups)
         )
 
         self._req_status: dict[ReqId, RequestOffloadState] = {}
@@ -1588,6 +1607,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
         for handler in self._store_handlers.values():
             handler.on_request_restarted(request.request_id)
         req_status.num_offload_hit_tokens = 0
+        req_status.num_full_attention_hit_tokens = 0
+        req_status.junction_boundary = None
 
         if req_status.transfer_jobs:
             logger.debug(
@@ -1634,7 +1655,14 @@ class OffloadingConnectorScheduler(OffloadingParent):
         sync_load = self._reserve_sync_load(
             req_status, num_computed_tokens, num_hit_tokens
         )
+        if self._offers_full_attention and num_hit_tokens is not None and not sync_load:
+            self._commit_full_attention(req_status)
         return num_hit_tokens, bool(num_hit_tokens) and not sync_load
+
+    def get_full_attention_match(self, request: Request) -> tuple[int, bool]:
+        """The hit of the full-attention groups, for a range load."""
+        req_status = self._req_status[request.request_id]
+        return req_status.num_full_attention_hit_tokens, True
 
     def _report_request_keys(self, req_status: RequestOffloadState) -> None:
         """Report the keys the request gained to the manager. Call this before
@@ -1699,6 +1727,43 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 return num_hit_tokens
         return self._commit_load(
             req_status, num_hit_tokens, max_num_new_tokens, probe, inputs
+        )
+
+    def _commit_full_attention(self, req_status: RequestOffloadState) -> None:
+        """Extend the committed hit with the readable full-attention chunks past
+        it. If the manager refuses them, the hit stays as it was."""
+        hit_end = (
+            req_status.num_locally_computed_tokens + req_status.num_offload_hit_tokens
+        )
+        end = req_status.junction_boundary or 0
+        plan = req_status.committed_plan
+        if end <= hit_end or (req_status.num_offload_hit_tokens and plan is None):
+            return
+        keys, positions = (
+            (list(plan.keys), list(plan.positions)) if plan is not None else ([], [])
+        )
+        for config_group_idx in self._full_attention_groups:
+            tokens_per_chunk = self.config.kv_group_configs[
+                config_group_idx
+            ].tokens_per_chunk
+            chunks = range(hit_end // tokens_per_chunk, cdiv(end, tokens_per_chunk))
+            offload_keys = req_status.group_states[config_group_idx].offload_keys
+            keys.extend(offload_keys[chunks.start : chunks.stop])
+            positions.extend((chunk + 1) * tokens_per_chunk for chunk in chunks)
+        if self._chunks_being_loaded and not self._chunks_being_loaded.isdisjoint(keys):
+            return
+        self._report_request_keys(req_status)
+        req_context = req_status.make_req_context()
+        committed = self.manager.commit_hits(keys, positions, req_context)
+        if committed is None or not committed.readable:
+            if plan is None:
+                self.manager.commit_hits((), (), req_context)
+            else:
+                self.manager.commit_hits(plan.keys, plan.positions, req_context)
+            return
+        req_status.load_sources = dict(committed.sources)
+        req_status.num_full_attention_hit_tokens = (
+            end - req_status.num_locally_computed_tokens
         )
 
     def _recommit_pending_plan(
@@ -1960,6 +2025,9 @@ class OffloadingConnectorScheduler(OffloadingParent):
         """Return one group's keys for a load from `start_chunk_idx` up to
         `num_cached_tokens`, ending with the partial tail's key if there is one."""
         partial_tail_boundary = req_status.partial_tail_boundary
+        if partial_tail_boundary != num_cached_tokens:
+            # Another connector loads the tail of the hit.
+            partial_tail_boundary = None
         num_chunks = cdiv(num_cached_tokens, group_config.tokens_per_chunk)
         end_chunk_idx = num_chunks - (partial_tail_boundary is not None)
         offload_keys = group_state.offload_keys
@@ -2003,6 +2071,22 @@ class OffloadingConnectorScheduler(OffloadingParent):
         self._current_batch_sync_load_bytes += num_bytes
         self._current_batch_sync_loads.add(req_id)
         return True
+
+    def get_loadable_window_group_ids(
+        self, request: Request, end_token: int
+    ) -> tuple[int, ...]:
+        """Groups whose sliding window or recurrent state at `end_token` is
+        committed."""
+        req_status = self._req_status[request.request_id]
+        num_hit_tokens = req_status.num_offload_hit_tokens
+        hit_end = req_status.num_locally_computed_tokens + num_hit_tokens
+        if not num_hit_tokens or end_token != hit_end:
+            return ()
+        return tuple(
+            group.group_idx
+            for group in self.config.kv_group_configs
+            if group.sliding_window_size_in_chunks is not None
+        )
 
     def get_external_cache_hit_sources(
         self,
@@ -2084,14 +2168,14 @@ class OffloadingConnectorScheduler(OffloadingParent):
         blocks: KVCacheBlocks,
         num_external_tokens: int,
         *,
-        load_start_token: int | None = None,
+        load_range: KVLoadRange | None = None,
     ):
         # A deferred async load arrives from update_from_output(), outside
         # schedule(): hold the manager for this call only.
         in_step = self._step_region is not None
         with nullcontext() if in_step else self.manager.lock:
             self._update_state_after_alloc(
-                request, blocks, num_external_tokens, load_start_token
+                request, blocks, num_external_tokens, load_range
             )
 
     def _update_state_after_alloc(
@@ -2099,11 +2183,12 @@ class OffloadingConnectorScheduler(OffloadingParent):
         request: Request,
         blocks: KVCacheBlocks,
         num_external_tokens: int,
-        load_start_token: int | None,
+        load_range: KVLoadRange | None,
     ):
         req_status = self._req_status[request.request_id]
         local = req_status.num_locally_computed_tokens
-        if num_external_tokens == 0:
+        window_group_ids = load_range.window_group_ids if load_range else ()
+        if load_range is not None or num_external_tokens == 0:
             # Includes sibling-managed loads, whose destinations are unknown here.
             group_ids = self._groups_sharing_offload_pool
             for group_idx, group_blocks in zip(
@@ -2113,6 +2198,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 self._current_batch_write_candidate_block_ids.update(
                     bid for bid in group_blocks[num_prefix_blocks:] if bid != 0
                 )
+        if num_external_tokens == 0 and not window_group_ids:
             self._release_plan(req_status)
             return
 
@@ -2123,18 +2209,18 @@ class OffloadingConnectorScheduler(OffloadingParent):
         block_ids = blocks.get_block_ids()
         unhashed = None if sync_load else blocks.get_unhashed_block_mask()
 
-        start = local if load_start_token is None else load_start_token
+        start = local if load_range is None else load_range.start_token
         num_cached_tokens = start + num_external_tokens
-        if load_start_token is not None:
+        if load_range is not None:
             hit_end = local + req_status.num_offload_hit_tokens
-            assert local <= start < num_cached_tokens <= hit_end
-        partial_tail_boundary = req_status.partial_tail_boundary
-        if partial_tail_boundary is not None:
-            assert partial_tail_boundary == num_cached_tokens
+            assert local <= start <= num_cached_tokens
+            assert num_cached_tokens <= max(
+                hit_end, local + req_status.num_full_attention_hit_tokens
+            )
 
         keys_to_load: list[OffloadKey] = []
         positions: list[int] = []
-        req_status.load_start_token = load_start_token
+        req_status.load_start_token = None if load_range is None else start
         req_status.load_key_ranges.clear()
         dst_block_ids: list[int] = []
         # per group
@@ -2146,7 +2232,17 @@ class OffloadingConnectorScheduler(OffloadingParent):
             group_blocks = block_ids[group_config.group_idx]
             tokens_per_block = group_config.tokens_per_block
             tokens_per_chunk = group_config.tokens_per_chunk
-            num_gpu_blocks = cdiv(num_cached_tokens, tokens_per_block)
+            group_start, group_end = start, num_cached_tokens
+            if (
+                load_range is not None
+                and group_config.sliding_window_size_in_chunks is not None
+            ):
+                # One connector restores the whole window at the prefix's end.
+                group_start = group_end = local
+                if group_config.group_idx in window_group_ids:
+                    assert load_range.window_end_token is not None
+                    group_end = load_range.window_end_token
+            num_gpu_blocks = cdiv(group_end, tokens_per_block)
 
             assert len(group_blocks) >= num_gpu_blocks
             # ``load_start_gpu_block_idx``: the index in ``group_blocks`` where the
@@ -2154,7 +2250,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
             # Unhashed blocks below the load start can belong to another
             # connector or to sparse groups (Mamba, SWA).
             # Skip nulls (sentinel / out-of-retention padding).
-            first_fresh_gpu_block_idx = cdiv(start, tokens_per_block)
+            first_fresh_gpu_block_idx = cdiv(group_start, tokens_per_block)
             load_start_gpu_block_idx = num_gpu_blocks
             for i in range(first_fresh_gpu_block_idx, num_gpu_blocks):
                 # Sync-load blocks are hashed at allocation: match by position.
@@ -2172,7 +2268,6 @@ class OffloadingConnectorScheduler(OffloadingParent):
                     max(load_start_gpu_block_idx, anchor_block), num_gpu_blocks
                 )
 
-            assert start % tokens_per_block == 0
             num_pending_gpu_blocks = num_gpu_blocks - load_start_gpu_block_idx
 
             if group_config.sliding_window_size_in_chunks is not None:
@@ -2184,6 +2279,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 )
 
             if num_pending_gpu_blocks:
+                assert group_start % tokens_per_block == 0
                 start_chunk_idx = (
                     load_start_gpu_block_idx // self.config.blocks_per_chunk
                 )
@@ -2191,7 +2287,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
                     req_status,
                     group_config,
                     group_state,
-                    num_cached_tokens,
+                    group_end,
                     start_chunk_idx,
                 )
                 keys_to_load.extend(group_keys_to_load)
@@ -2208,18 +2304,10 @@ class OffloadingConnectorScheduler(OffloadingParent):
                             load_start_gpu_block_idx * tokens_per_block,
                             chunk_idx * tokens_per_chunk,
                         )
-                        range_end = min(
-                            num_cached_tokens, (chunk_idx + 1) * tokens_per_chunk
-                        )
+                        range_end = min(group_end, (chunk_idx + 1) * tokens_per_chunk)
                         req_status.load_key_ranges.append((range_start, range_end, key))
 
             dst_block_ids.extend(group_blocks[load_start_gpu_block_idx:num_gpu_blocks])
-            if load_start_token is not None:
-                # A sibling may write before or after our range.
-                prefix = self._num_prefix_blocks(group_config.group_idx, local)
-                self._current_batch_write_candidate_block_ids.update(
-                    bid for bid in group_blocks[prefix:] if bid != 0
-                )
             group_sizes.append(num_pending_gpu_blocks)
             block_indices.append(load_start_gpu_block_idx)
 
@@ -2237,7 +2325,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         )
 
         # Null slots preserve transfer offsets and are excluded from fences.
-        if load_start_token is None:
+        if load_range is None:
             self._current_batch_write_candidate_block_ids.update(
                 bid for bid in dst_block_ids if bid != 0
             )

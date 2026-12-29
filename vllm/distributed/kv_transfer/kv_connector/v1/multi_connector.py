@@ -823,9 +823,15 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
 
         covered = num_computed_tokens
         ranges: dict[int, KVLoadRange] = {}
+        load_modes = [is_async for _, is_async in matches]
         for i, ((toks, _), connector) in enumerate(zip(matches, self._connectors)):
+            if not connector.supports_load_range:
+                continue
+            full_attention_toks, is_async = connector.get_full_attention_match(request)
+            if full_attention_toks > toks:
+                toks, load_modes[i] = full_attention_toks, is_async
             endpoint = num_computed_tokens + toks
-            if endpoint <= covered or not connector.supports_load_range:
+            if endpoint <= covered:
                 continue
             alignment = self._effective_load_range_alignment(connector)
             if ranges:
@@ -862,7 +868,7 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         ):
             return self._select_single_load(request, matches, num_computed_tokens)
 
-        async_loads = tuple(i for i in ranges if matches[i][1])
+        async_loads = tuple(i for i in ranges if load_modes[i])
         if async_loads and len(async_loads) != len(ranges):
             # A range request has one scheduler-level completion state. Mixing
             # sync and async children can acknowledge tokens that a sync child
@@ -879,7 +885,7 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             ),
             is_async=bool(async_loads),
             fallback_index=terminal_connector,
-            load_modes=tuple(is_async for _, is_async in matches),
+            load_modes=tuple(load_modes),
         )
         plan = self._assign_windows(request, prefix_plan)
         if plan is None:
