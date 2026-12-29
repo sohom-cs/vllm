@@ -222,6 +222,24 @@ class MooncakeStoreScheduler:
             request.request_id, request.num_tokens, request.block_hashes
         )
 
+    def _looks_up(self, request: Request) -> bool:
+        return (
+            self.enable_lookup
+            and not request.skip_reading_external_kv
+            and request.request_id not in self._load_failed_req_ids
+            and request.num_tokens >= self._lookup_align()
+        )
+
+    def lookahead_num_new_matched_tokens(
+        self, request: Request, num_computed_tokens: int
+    ) -> int | None:
+        if not self._looks_up(request):
+            return 0
+        hit_length = self.client.peek_hit_length(
+            request.request_id, request.num_tokens, request.block_hashes
+        )
+        return None if hit_length is None else max(0, hit_length - num_computed_tokens)
+
     def get_num_new_matched_tokens(
         self,
         request: Request,
@@ -232,14 +250,7 @@ class MooncakeStoreScheduler:
         Returns `(None, False)` when an async lookup is still in flight,
         signaling the scheduler to retry this request on a later step.
         """
-        if (
-            not self.enable_lookup
-            or request.skip_reading_external_kv
-            or request.request_id in self._load_failed_req_ids
-        ):
-            return 0, False
-
-        if request.num_tokens < self._lookup_align():
+        if not self._looks_up(request):
             return 0, False
 
         lookup_result = self.client.lookup(

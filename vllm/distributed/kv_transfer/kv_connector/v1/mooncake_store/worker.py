@@ -3268,6 +3268,25 @@ class LookupKeyClient:
         )
         return True
 
+    def peek_hit_length(
+        self, req_id: str, num_tokens: int, block_hashes: list[BlockHash]
+    ) -> int | None:
+        """The hit length `lookup` would return without waiting or a new RPC,
+        else None. Leaves the lookup and the circuit breaker as they are."""
+        state = self._lookups.get(req_id)
+        if (
+            state is None
+            or state.signature != _lookup_signature(num_tokens, block_hashes)
+            or state.completed_at is None
+            or time.monotonic() - state.completed_at > self._lookup_ttl_s
+        ):
+            return None
+        if state.result is not None:
+            return state.result.hit_length
+        if state.future.cancelled() or state.future.exception() is not None:
+            return 0
+        return state.future.result().hit_length
+
     def discard(self, req_id: str) -> None:
         """Drop any cached/in-flight lookup for `req_id` (e.g. on abort)."""
         state = self._lookups.pop(req_id, None)

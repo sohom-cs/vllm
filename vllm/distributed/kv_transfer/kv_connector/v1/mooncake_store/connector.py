@@ -280,6 +280,15 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
             request, num_computed_tokens
         )
 
+    def lookahead_num_new_matched_tokens(
+        self, request: Request, num_computed_tokens: int, *, may_start_lookup: bool
+    ) -> int | None:
+        # Lookups start when a request is added or at admission, never here.
+        assert self.connector_scheduler is not None
+        return self.connector_scheduler.lookahead_num_new_matched_tokens(
+            request, num_computed_tokens
+        )
+
     def update_state_after_alloc(
         self,
         request: Request,

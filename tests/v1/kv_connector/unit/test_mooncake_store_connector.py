@@ -1022,6 +1022,7 @@ def test_lookup_client_refreshes_changed_or_expired_query(monkeypatch, change):
         first = state.future
         _wait_completed(state)
         assert first.result().hit_length == 32
+        assert client.peek_hit_length("req", num_tokens, hashes) == 32
         if change == "expired":
             # Prefetched long before the scheduler's first probe.
             clock[0] = 3.0
@@ -1034,12 +1035,29 @@ def test_lookup_client_refreshes_changed_or_expired_query(monkeypatch, change):
             else:
                 clock[0] = 3.0
 
+        assert client.peek_hit_length("req", num_tokens, hashes) is None
         client.lookup("req", num_tokens, hashes, non_block=True)
         refreshed = client._lookups["req"].future
         assert refreshed is not first
         assert refreshed.result(timeout=5).hit_length == 32
         assert client.lookup("req", num_tokens, hashes, non_block=True).hit_length == 32
         assert sock.send_multipart.call_count == 2
+    finally:
+        client.close()
+
+
+def test_peek_at_a_failed_lookup_is_a_miss_and_leaves_the_breaker():
+    client, sock = _make_lookup_client({"lookup_prefetch_limit": 1})
+    sock.recv.side_effect = RuntimeError("store is down")
+    try:
+        assert client.prefetch("req", 48, [])
+        with pytest.raises(RuntimeError):
+            _wait_completed(client._lookups["req"])
+        client.executor.submit(lambda: None).result(timeout=5)
+        with patch.object(client, "circuit_breaker") as breaker:
+            assert client.peek_hit_length("req", 48, []) == 0
+        assert not breaker.mock_calls
+        assert client._lookups["req"].result is None
     finally:
         client.close()
 
@@ -1063,6 +1081,7 @@ def test_pending_lookup_is_not_restarted_by_ttl(monkeypatch, prefetched):
             assert client.lookup("req", 48, [], non_block=True) is None
         first = client._lookups["req"].future
         clock[0] = 3.0
+        assert client.peek_hit_length("req", 48, []) is None
         assert client.lookup("req", 48, [], non_block=True) is None
         assert client._lookups["req"].future is first
         gate.set()
@@ -1182,12 +1201,17 @@ def test_get_num_new_matched_tokens_async_defers_then_reports():
     )
 
     # Lookup not ready -> defer.
-    mock_client.lookup.return_value = None
+    mock_client.lookup.return_value = mock_client.peek_hit_length.return_value = None
+    assert sched.lookahead_num_new_matched_tokens(request, 0) is None
     assert sched.get_num_new_matched_tokens(request, 0) == (None, False)
     assert "r1" not in sched.load_specs
 
     # Lookup ready with a hit -> report need_to_allocate + async-load flag.
     hit = 3 * block_size
+    mock_client.peek_hit_length.return_value = hit
+    assert sched.lookahead_num_new_matched_tokens(request, block_size) == 2 * block_size
+    assert sched.lookahead_num_new_matched_tokens(request, 4 * block_size) == 0
+    assert "r1" not in sched.load_specs
     boundary = TailKeyBoundary(group_id=0, num_tokens=4 * block_size)
     mock_client.lookup.return_value = MooncakeLookupResult(hit, (boundary,))
     need, load_async = sched.get_num_new_matched_tokens(request, 0)
