@@ -1190,6 +1190,8 @@ class Scheduler(SchedulerInterface):
 
             step_skipped_waiting: deque[Request] = deque()
             step_skipped_kv_holding: deque[Request] = deque()
+            # The waiting request that could not get KV blocks, if any.
+            kv_blocked_request: Request | None = None
             step_skipped_async_kv: deque[Request] = deque()
             # Async loads started this step: newer than any block-holder.
             step_started_kv_loads: list[Request] = []
@@ -1699,6 +1701,7 @@ class Scheduler(SchedulerInterface):
                     if request.has_encoder_inputs and not self.is_encoder_decoder:
                         self.encoder_cache_manager.free(request)
                     stopped_on_kv = True
+                    kv_blocked_request = request
                     break
 
                 if num_recyclable_hit_blocks:
@@ -1871,6 +1874,9 @@ class Scheduler(SchedulerInterface):
                 self.waiting.prepend_requests(step_skipped_waiting)
             if step_skipped_async_kv:
                 self.async_kv_waiting.prepend_requests(step_skipped_async_kv)
+
+            if kv_blocked_request is not None:
+                self._evict_idle_sessions(kv_blocked_request, scheduled_timestamp)
 
             # DP prefill balancing: on a step that admitted prefills (release),
             # record whether it was capacity-bound.
@@ -2108,13 +2114,22 @@ class Scheduler(SchedulerInterface):
         assert request.status == RequestStatus.RUNNING, (
             "Only running requests can be preempted"
         )
+        self._release_request(request, timestamp, drop_stale_output)
+        request.status = RequestStatus.PREEMPTED
+        # Put the request back to the waiting queue.
+        self.waiting.prepend_request(request)
+
+    def _release_request(
+        self, request: Request, timestamp: float, drop_stale_output: bool = False
+    ) -> None:
+        """Free the KV cache and the worker state of a request, which starts from
+        scratch at its next admission. The caller sets its status and queue."""
         if self.aux_output_connector is not None:
             self.aux_output_connector.request_finished(request)
         self._free_request_blocks(request)
         self.encoder_cache_manager.free(request)
         self._pending_encoder_input_ids.pop(request.request_id, None)
         self._inflight_prefills.discard(request)
-        request.status = RequestStatus.PREEMPTED
         request.num_computed_tokens = 0
         if request.spec_token_ids:
             request.spec_token_ids = []
@@ -2136,9 +2151,49 @@ class Scheduler(SchedulerInterface):
             self._num_preempted_reqs += 1
             request.record_event(EngineCoreEventType.PREEMPTED, timestamp)
 
-        # Put the request back to the waiting queue.
-        self.waiting.prepend_request(request)
         self.reset_preempted_req_ids.add(request.request_id)
+
+    def _evict_idle_sessions(self, blocked: Request, timestamp: float) -> None:
+        """Free the KV cache of streaming sessions outside `running` until
+        `blocked` would fit in a later step.
+
+        A session that waits for its next input goes at once if the connector can
+        bring its KV back. Everything else would be computed again, so it goes
+        only when nothing runs and no step could free a block.
+        """
+        restorable = (
+            self.connector is not None and self.connector.restores_released_requests
+        )
+        if self.running and not restorable:
+            return
+        idle: list[Request] = []
+        waiting: list[Request] = []
+        for request in self.kv_holding_waiting:
+            if (
+                request is blocked
+                or not request.resumable
+                or not request.num_computed_tokens
+                or request.num_in_flight_tokens
+            ):
+                continue
+            if request.status == RequestStatus.WAITING_FOR_STREAMING_REQ:
+                idle.append(request)
+            elif request.status == RequestStatus.WAITING:
+                waiting.append(request)
+
+        # Frees may be deferred, so count the released blocks here.
+        num_free = self.kv_cache_manager.block_pool.get_num_free_blocks()
+        # An upper bound: prefix cache hits are left out.
+        num_needed = blocked.num_tokens // self.block_size + 1
+        for victim in idle if self.running else idle + waiting:
+            if num_free >= num_needed:
+                break
+            num_free += sum(
+                map(len, self.kv_cache_manager.get_block_ids(victim.request_id))
+            )
+            self.kv_holding_waiting.remove_request(victim)
+            self._release_request(victim, timestamp)
+            self._enqueue_waiting_request(victim)
 
     def _update_after_schedule(self, scheduler_output: SchedulerOutput) -> None:
         # Advance the number of computed tokens for the request AFTER

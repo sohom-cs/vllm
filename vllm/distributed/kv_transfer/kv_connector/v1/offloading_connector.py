@@ -90,6 +90,12 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         # Loads wait for the compute stream before writing to the device.
         return False
 
+    @property
+    def restores_released_requests(self) -> bool:
+        # The tiers got the chunks when they were computed, or get them when the
+        # scheduler releases the request (store_trigger="on_preemption").
+        return True
+
     def __init__(
         self,
         vllm_config: VllmConfig,

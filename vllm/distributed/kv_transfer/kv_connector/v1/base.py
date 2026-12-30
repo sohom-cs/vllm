@@ -615,6 +615,12 @@ class KVConnectorBase_V1(ABC):
     # Scheduler-side methods
     # ==============================
 
+    @property
+    def restores_released_requests(self) -> bool:
+        """Whether a request can load its KV again after the scheduler has freed
+        its blocks, instead of computing it."""
+        return False
+
     def bind_kv_cache_manager(self, kv_cache_manager: "KVCacheManager") -> None:
         """Bind the scheduler's cache manager after it has been constructed."""
         self._kv_cache_manager = kv_cache_manager
