@@ -812,7 +812,7 @@ def test_refreshed_lease_does_not_collect_evicted_keys(
     for i in range(10):
         _store(mgr, [_key(i)], retain="L1")
     # Two chunks and at most as many missing ones.
-    assert len(mgr._retention._key_to_leases) <= 4
+    assert len(mgr._retention._num_leases) <= 4
     assert _store(mgr, [_key(20)]) == [_key(8)]
 
 
@@ -835,7 +835,7 @@ def test_ended_lease_does_not_retain_a_late_chunk(clock: _FakeClock) -> None:
     _store(mgr, [k1, k2, k3])
     assert _retained(mgr) == 0
     assert not mgr._retention._pending_retains
-    assert not mgr._retention._key_to_leases
+    assert not mgr._retention._num_leases
 
 
 def test_shared_envelope_children_each_retain_their_keys(clock: _FakeClock) -> None:
@@ -1023,7 +1023,7 @@ def test_retained_gauge_counts_a_chunk_once_under_two_leases(
     # A second lease over a chunk that already carries one raises lease_cnt but
     # must not count the chunk twice.
     _reuse(mgr, [k1], _act("cpu.retain", lease_id="L2"))
-    assert mgr._retention._key_to_leases[k1] == {"L1", "L2"}
+    assert mgr._retention._num_leases[k1] == 2
     assert _retained(mgr) == 2
     _assert_split(mgr)
 
