@@ -3,6 +3,7 @@
 """python -m pytest benchmarks/kv_offload/kv_tier_replay"""
 
 import gzip
+import itertools
 import json
 import random
 
@@ -11,6 +12,7 @@ from replay import (
     ARMS,
     CPU,
     GPU,
+    AgeBands,
     Arm,
     Model,
     Router,
@@ -95,6 +97,19 @@ def test_evictor_skips_hot_files_and_stops_at_70_percent():
     assert len(storage) == 70 and all(chunk in storage for chunk in range(80, 95))
     was_on_cpu = sum(chunk < 10 for chunk in storage.deleted)
     assert storage.count["deleted, copy on CPU"] == was_on_cpu
+
+
+@pytest.mark.parametrize(
+    ("share", "swap", "good"),
+    [(1.0, False, True), (0.1, False, False), (0.1, True, True)],
+)
+def test_age_bands_delete_the_old_half_first(share, swap, good):
+    """A small queue fills up with young files unless it swaps them for older ones."""
+    ages = {file: 60.0 * file for file in range(200)}
+    queue = AgeBands([60 * 100], share, swap)
+    deleted = list(itertools.islice(queue.victims(ages, len(ages)), 60))
+    assert len(set(deleted)) == 60 and len(queue.queued) <= share * 200
+    assert all(file >= 100 for file in deleted) == good
 
 
 def test_stamp_is_renewed_at_most_once_per_interval():

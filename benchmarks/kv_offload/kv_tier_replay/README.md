@@ -64,6 +64,30 @@ A CPU tier of 1.2 times the GPU cache, with one unrelated prompt of 60,000 token
 | Lease on every turn, 60 min | 0.4 (0.3) | 4.7 (5.1) | 13.3 (13.7) | 20.9 (21.5) |
 | Lease on every turn, dropped when the session ends | 0.1 (0.0) | 3.7 (4.2) | 12.8 (13.2) | 20.5 (21.1) |
 
+### When storage is full
+
+With `--storage 4` the storage tier holds four times the CPU tier, and files are deleted as [llm-d's PVC evictor](https://github.com/llm-d/llm-d-kv-cache/tree/main/kv_connectors/pvc_evictor) does it: from 85% down to 70%, in the order in which its crawlers find them, and no file that was read or stored in the last hour. `--oldest-first` is exact LRU. `--bands` is the queue of the [age-band branch](https://github.com/guygir/llm-d-kv-cache-manager/tree/codex/age-banded-candidates): crawlers fill it, and the deleter takes the oldest band first.
+
+```bash
+python replay.py syfi_coding_trace.jsonl.gz --arms LRU --storage 4 --renew 10 --hours 7 --warm-up 1 \
+    --bands 60 90 120 180 240 360 --queue 0.01 --swap > evictor.jsonl
+python report.py --evictor evictor.jsonl
+```
+
+Prompt tokens computed again, in percent, by the share of all files that the queue holds:
+
+| Order | 1% | 10% | 30% | All |
+| --- | --- | --- | --- | --- |
+| Bands at 1 min, 5 min, 1 h and 1 day (the default) | 0.46 | 0.45 | 0.34 | 0.32 |
+| Bands at 1, 1.5, 2, 3, 4 and 6 h | 0.45 | 0.33 | 0.29 | 0.28 |
+| The same with `--swap` | 0.28 | 0.28 | 0.27 | 0.28 |
+
+Without a queue it is 0.46, and 0.23 with the oldest files first.
+
+- A file can be deleted after one hour, so with the default bands nearly all candidates are in the same one.
+- The order of discovery says nothing about age. A queue that is small against the number of files fills up with whatever comes first.
+- With `--swap` the crawlers go on when the queue is full, and an older file replaces one of the youngest. Here they look at ten files for each one that is deleted. With one file (`--scan 1`) the two values are 0.46 and 0.40.
+
 ## Not modeled
 
 - No speed: turns start and end when they did in the recording. The replay counts chunks, it does not know seconds or throughput, and a slow engine would change the pauses.

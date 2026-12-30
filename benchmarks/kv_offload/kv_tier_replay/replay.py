@@ -12,6 +12,7 @@ explains the arms, the traces and what is left out.
 """
 
 import argparse
+import bisect
 import gzip
 import heapq
 import itertools
@@ -109,9 +110,10 @@ class Storage(dict):
     Unlimited by default. With a capacity, `evict` works like llm-d's PVC evictor
     (llm-d-kv-cache, kv_connectors/pvc_evictor): from 85% on it deletes files down to
     70% and skips those with a stamp younger than `hot_s`. It takes them in discovery
-    order, which is by hash; `oldest_first` sorts by stamp instead. A stamp is renewed
-    when the chunk is read from storage or offered for a store again, but not before it
-    is `renew_s` old. `renew_on` can add the turns that find it on the CPU tier or GPU.
+    order, which is by hash; `oldest_first` sorts by stamp instead, and `queue` is an
+    `AgeBands`. A stamp is renewed when the chunk is read from storage or offered for a
+    store again, but not before it is `renew_s` old. `renew_on` can add the turns that
+    find it on the CPU tier or GPU.
     """
 
     def __init__(
@@ -121,10 +123,11 @@ class Storage(dict):
         renew_s=0.0,
         renew_on=(),
         oldest_first=False,
+        queue=None,
     ):
         super().__init__()
         self.capacity, self.hot_s, self.renew_s = capacity, hot_s, renew_s
-        self.renew_on, self.oldest_first = renew_on, oldest_first
+        self.renew_on, self.oldest_first, self.queue = renew_on, oldest_first, queue
         self.position = 0  # of the evictor in its sweep over the directories
         self.deleted = {}  # chunk -> whether the CPU tier had it then
         self.count = Counter()
@@ -153,16 +156,71 @@ class Storage(dict):
         if len(self) < 0.85 * self.capacity:
             return
         cold = [c for c, stamp in self.items() if clock.now - stamp >= self.hot_s]
-        if self.oldest_first:
+        if self.queue:
+            ages = {chunk: clock.now - self[chunk] for chunk in cold}
+            cold = self.queue.victims(ages, len(self))
+        elif self.oldest_first:
             cold.sort(key=self.__getitem__)
         else:
             cold.sort(key=lambda chunk: (_directory(chunk) - self.position) % 2**32)
-        for chunk in cold[: len(self) - int(0.7 * self.capacity)]:
+        for chunk in itertools.islice(cold, len(self) - int(0.7 * self.capacity)):
             del self[chunk]
             self.deleted[chunk] = on_cpu(chunk)
             self.count["deleted"] += 1
             self.count["deleted, copy on CPU"] += self.deleted[chunk]
             self.position = _directory(chunk)
+
+
+class AgeBands:
+    """The deletion queue of guygir's age-band branch of the PVC evictor.
+
+    Crawlers walk over the files and queue the cold ones. The deleter takes the oldest
+    band first, and in a band the file that was found first. The queue holds `share` of
+    the files. When it is full the crawlers wait. With `swap` they go on, and a file of
+    an older band replaces one of the youngest. They see every file between two
+    cleanups, and `scan` files for each deletion during a cleanup.
+    """
+
+    def __init__(self, borders_s=(), share=1.0, swap=False, scan=10):
+        self.borders_s, self.share, self.swap, self.scan = borders_s, share, swap, scan
+        self.queued = {}  # file -> None, in the order they were found
+        self.position = 0  # of the crawlers in the directories
+
+    def victims(self, ages, files):
+        """Yield the files to delete. `ages` has the cold ones, `files` counts all."""
+        room = max(1, int(self.share * files))
+        band = {f: bisect.bisect_right(self.borders_s, age) for f, age in ages.items()}
+        walk = sorted(band, key=lambda f: (_directory(f) - self.position) % 2**32)
+        self.queued = {f: None for f in self.queued if f in band}
+        bands = defaultdict(OrderedDict)
+        for file in self.queued:
+            bands[band[file]][file] = None
+        steps = itertools.cycle(walk)
+        waiting = None  # the file that a crawler holds while the queue is full
+
+        def crawl(count):
+            nonlocal waiting
+            for _ in range(count):
+                file = next(steps) if waiting is None else waiting
+                waiting = None
+                self.position = _directory(file)
+                if file in band and file not in self.queued:
+                    if len(self.queued) >= room:
+                        youngest = min(b for b in bands if bands[b])
+                        if not self.swap:
+                            waiting = file
+                            return
+                        if band[file] <= youngest:
+                            continue
+                        del self.queued[bands[youngest].popitem()[0]]
+                    self.queued[file] = bands[band[file]][file] = None
+
+        crawl(len(walk))
+        while self.queued:
+            file, _ = bands[max(b for b in bands if bands[b])].popitem(last=False)
+            del self.queued[file], band[file]
+            yield file
+            crawl(self.scan if self.queued else len(walk))
 
 
 def _directory(chunk):
@@ -652,6 +710,10 @@ def main():
         help="renew the stamp also when a turn finds the chunk there",
     )
     add("--oldest-first", action="store_true", help="order of the storage evictor")
+    add("--bands", nargs="*", type=float, help="age bands of its queue, in minutes")
+    add("--queue", type=float, default=0.1, help="share of the files in that queue")
+    add("--swap", action="store_true", help="a full queue swaps young files for older")
+    add("--scan", type=int, default=10, help="files the crawlers see for each deletion")
     add("--engine", action="store_true", help="vLLM's managers, not the stand-in")
     add("--series", action="store_true", help="keep one row per metrics scrape")
     args = parser.parse_args()
@@ -664,6 +726,10 @@ def main():
     backend = Model
     if args.engine:
         from engine import Engine as backend
+    order = "oldest first" if args.oldest_first else "discovery"
+    if args.bands is not None:
+        order = f"{len(args.bands) + 1} bands, queue of {args.queue:.0%}"
+        order += ", swap" if args.swap else ""
     for draw in range(args.draws):
         if coding:
             size = args.developers, args.hours
@@ -683,6 +749,9 @@ def main():
                 args.renew_on,
                 args.oldest_first,
             )
+            if args.bands is not None:
+                borders = [60 * minutes for minutes in args.bands]
+                storage.queue = AgeBands(borders, args.queue, args.swap, args.scan)
             tiers = backend(tier, storage)
             count, series = replay(
                 turns, ARMS[name], tiers, storage, gpu, warm_up, chunk
@@ -691,7 +760,7 @@ def main():
                 "trace": args.trace.name, "arm": name, "draw": draw,
                 "pressure": pressure, "background": args.background,
                 "cpu_over_gpu": args.cpu_over_gpu, "renew": renew,
-                "renew_on": args.renew_on, "oldest_first": args.oldest_first,
+                "renew_on": args.renew_on, "order": order,
                 "seconds": until - warm_up, "chunk_tokens": chunk,
                 "cpu_tokens": tier * chunk, "gpu_tokens": gpu * chunk,
                 "turns": len(turns), **count,

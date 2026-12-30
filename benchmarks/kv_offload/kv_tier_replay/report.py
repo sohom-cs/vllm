@@ -88,11 +88,11 @@ def evictor(rows):
     groups = defaultdict(list)
     for r in rows:
         also = " and ".join(tier.upper() for tier in r["renew_on"])
-        order = "oldest first" if r["oldest_first"] else "discovery"
-        groups[r["renew"], f"storage{' and ' + also if also else ''}", order].append(r)
+        on = f"storage{' and ' + also if also else ''}"
+        groups[r["renew"], on, r["order"]].append(r)
     out = []
     for (renew, on, order), runs in groups.items():
-        lost = [share(r, "lost") for r in runs]
+        lost = [100 * r["back lost"] / r["prompt"] for r in runs]
         needed = [100 * r["deleted, missed"] / r["files deleted"] for r in runs]
         on_cpu = [
             100 * r["files deleted, copy on CPU"] / r["files deleted"] for r in runs
@@ -105,7 +105,7 @@ def evictor(rows):
     table(
         ["Stamp renewed at most every", "On a hit in", "Deletion order",
          "Deleted files that a turn needed", "Deleted while on the CPU tier",
-         "Returning KV computed again", "Stamps per second"],
+         "Prompt tokens computed again", "Stamps per second"],
         out,
     )  # fmt: skip
 
