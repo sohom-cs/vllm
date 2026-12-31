@@ -18,6 +18,7 @@ from replay import (
     Router,
     Storage,
     Turn,
+    _with_pauses,
     clock,
     mean_parked,
     replay,
@@ -57,6 +58,19 @@ def test_model_repeats_vllm(name):
         outcomes.append((*counts, storage, storage.deleted, storage.count))
     assert outcomes[0] == outcomes[1]
     assert outcomes[0][0]["storage"] > 0
+
+
+@pytest.mark.parametrize("name", ["LRU", "lease on every turn, 10 min"])
+def test_model_repeats_vllm_without_storage(name):
+    engine = pytest.importorskip("engine")
+    counts = []
+    for backend in (engine.Engine, Model):
+        storage = Storage(capacity=0)
+        run = replay(random_turns(1), ARMS[name], backend(150, storage), storage, 30)
+        counts.append(run[0])
+        assert not storage
+    assert counts[0] == counts[1]
+    assert counts[0]["back lost"] > 0 and not counts[0]["storage"]
 
 
 def test_lease_on_every_turn_is_lru_if_turns_take_no_time():
@@ -142,6 +156,20 @@ def test_fill_gate_with_hysteresis():
         router.scrape(fill, 0.0, 0)
         states.append(router.full)
     assert states == [False, True, True, False, False]
+
+
+def test_pauses_move_the_later_rounds():
+    """Rounds that overlap keep their overlap; the rest of the session moves."""
+    rounds = [
+        (0.0, 10.0, 5000, 0, True),
+        (12.0, 20.0, 6000, 5000, False),  # 2 s after a tool call
+        (18.0, 30.0, 7000, 6000, False),  # starts before the round above ends
+        (90.0, 95.0, 8000, 7000, True),  # 60 s after an answer
+    ]
+    moved = _with_pauses(rounds, after_tool=10, after_answer=0.5)
+    assert [start for start, *_ in moved] == [0.0, 30.0, 36.0, 78.0]
+    assert [end - start for start, end, *_ in moved] == [10.0, 8.0, 12.0, 5.0]
+    assert _with_pauses(rounds, 1.0, 1.0) == rounds
 
 
 def test_tracelab_sessions(tmp_path):

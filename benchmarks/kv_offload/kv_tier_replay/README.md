@@ -88,6 +88,35 @@ Without a queue it is 0.46, and 0.23 with the oldest files first.
 - The order of discovery says nothing about age. A queue that is small against the number of files fills up with whatever comes first.
 - With `--swap` the crawlers go on when the queue is full, and an older file replaces one of the youngest. Here they look at ten files for each one that is deleted. With one file (`--scan 1`) the two values are 0.46 and 0.40.
 
+### The engines of llm-d.github.io#568
+
+3.3 million tokens in GPU memory, 4.0 million in CPU memory, no storage. 40, 50 and 60 developers on one engine are the 240, 300 and 360 on six in the post. Twenty draws, a lease of 10 minutes on every turn. First number: prompt tokens computed again, second: all computed prompt tokens, both against LRU.
+
+```bash
+python replay.py syfi_coding_trace.jsonl.gz --cpu-tokens 4.0e6 --cpu-over-gpu 1.2 --storage 0 --draws 20 \
+  --developers 50 --background 0.25 --arms LRU "lease on every turn, 10 min" > leases.jsonl
+```
+
+| One-off prompts per turn | 40 developers | 50 | 60 |
+| --- | ---: | ---: | ---: |
+| 0 | -7%, -6% | -10%, -9% | -14%, -12% |
+| 1/8 | -21%, -13% | -20%, -13% | -21%, -15% |
+| 1/4 | -28%, -15% | -27%, -16% | -27%, -16% |
+| 1/2 | -39%, -16% | -36%, -17% | -34%, -17% |
+| 1 | -47%, -15% | -44%, -16% | -42%, -16% |
+
+With more one-off prompts a lease saves more, but the tokens that nobody can save grow too.
+
+Pauses times a factor (`--pauses TOOL ANSWER`), 50 developers, one one-off prompt per four turns. The columns with a lease are prompt tokens computed again against LRU.
+
+| Pauses | LRU, share of prompt tokens computed again | 5 min | 10 min | 30 min | 60 min |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| As recorded | 14% | -29% | -27% | -27% | -27% |
+| After an answer x 0.25 | 7% | -46% | -46% | -45% | -45% |
+| After an answer x 4 | 9% | -28% | -30% | -30% | -29% |
+| After a tool call x 30 | 25% | -19% | -19% | -17% | -17% |
+| After a tool call x 300 | 27% | -16% | -20% | -19% | -18% |
+
 ## Not modeled
 
 - No speed: turns start and end when they did in the recording. The replay counts chunks, it does not know seconds or throughput, and a slow engine would change the pauses.

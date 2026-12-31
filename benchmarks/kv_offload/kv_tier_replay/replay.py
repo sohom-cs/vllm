@@ -81,7 +81,7 @@ _85, _90, _90_80 = (
 )
 ARMS = {
     "LRU": Arm(),
-    **{f"lease on every turn, {m} min": _lease(m) for m in (1, 5, 15, 60)},
+    **{f"lease on every turn, {m} min": _lease(m) for m in (1, 5, 10, 15, 30, 60)},
     "lease after final answers only": _lease(15, lease_on="answer"),
     "lease after tool calls only": _lease(15, lease_on="tool call"),
     "release at session end": _lease(60, at_end="cpu.release"),
@@ -107,7 +107,8 @@ LONG_PAUSE_S = 60.0
 class Storage(dict):
     """The files of the storage tier: chunk -> time stamp.
 
-    Unlimited by default. With a capacity, `evict` works like llm-d's PVC evictor
+    Unlimited by default, and none at all with a capacity of 0. With another capacity,
+    `evict` works like llm-d's PVC evictor
     (llm-d-kv-cache, kv_connectors/pvc_evictor): from 85% on it deletes files down to
     70% and skips those with a stamp younger than `hot_s`. It takes them in discovery
     order, which is by hash; `oldest_first` sorts by stamp instead, and `queue` is an
@@ -133,6 +134,8 @@ class Storage(dict):
         self.count = Counter()
 
     def store(self, chunk):
+        if not self.capacity:
+            return
         if chunk in self:  # the fs tier does not write a file twice
             self.touch(chunk)
         else:
@@ -617,14 +620,17 @@ def mooncake(path):
     return turns
 
 
-def stretches(developers, counts, hours, seed, chunk_tokens, background=0.0):
+def stretches(
+    developers, counts, hours, seed, chunk_tokens, background=0.0, pauses=(1.0, 1.0)
+):
     """Turns of random stretches of recorded work, many at the same time.
 
     A stretch is a window of `hours` of one developer's time with at least one round in
     it. `counts` says how many run in each window of the replay, one after another. Each
     copy gets sessions and text of its own, so two stretches share no KV. `background`
     one-off prompts of 60,000 tokens come with each turn, the mix of
-    llm-d.github.io#568.
+    llm-d.github.io#568. `pauses` stretches the time after a tool call and after an
+    answer; what moves past the end of the window is cut.
     """
     rng, new_id, window = random.Random(seed), itertools.count(), hours * 3600
     windows = [
@@ -641,11 +647,24 @@ def stretches(developers, counts, hours, seed, chunk_tokens, background=0.0):
                     shift = (position - number) * window
                     sessions[name].append((start + shift, end + shift, *rest))
             for own in sessions.values():
-                turns += _session(own, next(session_ids), new_id, chunk_tokens)
+                own = _with_pauses(own, *pauses)
+                played = _session(own, next(session_ids), new_id, chunk_tokens)
+                turns += (t for t in played if t.start < (position + 1) * window)
     for turn in rng.sample(turns, k=int(background * len(turns))):
         chunks = list(itertools.islice(new_id, 60_000 // chunk_tokens))
         turns.append(Turn(turn.start, turn.end, 60_000, chunks, None))
     return sorted(turns, key=lambda turn: turn.start)
+
+
+def _with_pauses(rounds, after_tool, after_answer):
+    """The rounds of a session with its pauses times these factors."""
+    moved, shift = [], 0.0
+    for i, (start, end, *sizes, tool) in enumerate(rounds):
+        moved.append((start + shift, end + shift, *sizes, tool))
+        if i + 1 < len(rounds):
+            pause = max(0.0, rounds[i + 1][0] - end)
+            shift += pause * ((after_tool if tool else after_answer) - 1)
+    return moved
 
 
 def _session(rounds, session, new_id, chunk_tokens):
@@ -681,6 +700,7 @@ def main():
         default=[1.0],
         help="mean parked KV over the CPU tier; sets the tier's size for each draw",
     )
+    add("--cpu-tokens", type=float, help="size of the CPU tier, instead of --pressure")
     add("--cpu-over-gpu", type=float, default=12.0, help="CPU tier over GPU cache")
     add(
         "--developers",
@@ -692,8 +712,16 @@ def main():
     add("--hours", type=float, default=1.5, help="length of a window")
     add("--warm-up", type=float, default=0.5, help="hours that are not counted")
     add("--background", type=float, default=0.0, help="one-off prompts per turn")
+    add(
+        "--pauses",
+        nargs=2,
+        type=float,
+        default=[1.0, 1.0],
+        metavar=("TOOL", "ANSWER"),
+        help="factors for the pauses after a tool call and after an answer",
+    )
     add("--chunk", type=int, default=2048, help="tokens per chunk (Mooncake: 512)")
-    add("--storage", type=float, default=math.inf, help="its size in CPU tiers")
+    add("--storage", type=float, default=math.inf, help="size in CPU tiers, 0: none")
     add("--hot", type=float, default=60, help="minutes a file is safe after its stamp")
     add(
         "--renew",
@@ -733,12 +761,16 @@ def main():
     for draw in range(args.draws):
         if coding:
             size = args.developers, args.hours
-            turns = stretches(source, *size, draw, chunk, args.background)
+            mix = args.background, args.pauses
+            turns = stretches(source, *size, draw, chunk, *mix)
         else:
             turns = sample_sessions(source, draw)
         parked = mean_parked(turns, warm_up, until)
+        pressures = args.pressure
+        if args.cpu_tokens:
+            pressures = [parked * chunk / args.cpu_tokens]
         for pressure, renew, name in itertools.product(
-            args.pressure, args.renew, args.arms
+            pressures, args.renew, args.arms
         ):
             tier = round(parked / pressure)
             gpu = round(tier / args.cpu_over_gpu)
@@ -759,6 +791,8 @@ def main():
             row = {
                 "trace": args.trace.name, "arm": name, "draw": draw,
                 "pressure": pressure, "background": args.background,
+                "pauses": args.pauses,
+                "developers": args.cpu_tokens and args.developers[0],
                 "cpu_over_gpu": args.cpu_over_gpu, "renew": renew,
                 "renew_on": args.renew_on, "order": order,
                 "seconds": until - warm_up, "chunk_tokens": chunk,

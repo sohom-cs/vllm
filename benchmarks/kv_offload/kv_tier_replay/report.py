@@ -2,11 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Markdown tables and a plot from the output of replay.py.
 
-python report.py out.jsonl              # storage reads of every arm, by pressure
+python report.py out.jsonl              # KV read or computed again, by pressure
 python report.py out.jsonl --detail 2   # where the KV was, at one pressure
 python report.py out.jsonl --evictor    # runs with a limited storage tier
 python report.py out.jsonl --timeline   # one draw over time (replay.py --series)
-python report.py out.jsonl --plot a.png # storage reads over pressure
+python report.py out.jsonl --plot a.png # the same as a plot
 """
 
 import argparse
@@ -28,14 +28,15 @@ def share(row, name):
     return 100 * row.get(f"back {name}", 0) / row["back"]
 
 
+def again(row):
+    """Returning KV that is read from storage, or computed again without it."""
+    return row.get("back storage", 0) + row.get("back lost", 0)
+
+
 def change(arm, lru):
-    """Storage reads against LRU in percent, for each draw."""
+    """`again` against LRU in percent, for each draw."""
     pairs = [(arm[draw], lru[draw]) for draw in arm if draw in lru]
-    return [
-        100 * (a.get("back storage", 0) / b["back storage"] - 1)
-        for a, b in pairs
-        if b.get("back storage")
-    ]
+    return [100 * (again(a) / again(b) - 1) for a, b in pairs if again(b)]
 
 
 def table(header, rows):
@@ -46,8 +47,8 @@ def table(header, rows):
     print()
 
 
-def sweep(cells):
-    """LRU: share of the returning KV read from storage. Other arms: against LRU."""
+def sweep(cells, load):
+    """LRU: share of the KV read or computed again. Other arms: change against LRU."""
     arms = list(dict.fromkeys(arm for _, arm in cells))
     pressures = sorted({pressure for pressure, _ in cells})
     rows = []
@@ -58,11 +59,12 @@ def sweep(cells):
             if not draws:
                 row.append("")
             elif arm == "LRU":
-                row.append(spread(share(r, "storage") for r in draws.values()) + "%")
+                shares = [100 * again(r) / r["back"] for r in draws.values()]
+                row.append(spread(shares) + "%")
             else:
                 row.append(spread(change(draws, lru), sign=True) + "%")
         rows.append(row)
-    table(["Parked KV / CPU tier", *map(str, pressures)], rows)
+    table([load, *map(str, pressures)], rows)
 
 
 def detail(cells, pressure):
@@ -138,12 +140,12 @@ def plot(cells, path, title):
     figure, axes = pyplot.subplots(figsize=(7.5, 4.5))
     lines = defaultdict(list)
     for (pressure, arm), draws in cells.items():
-        values = [share(r, "storage") for r in draws.values()]
+        values = [100 * again(r) / r["back"] for r in draws.values()]
         lines[arm].append((pressure, mean(values)))
     for arm, points in lines.items():
         axes.plot(*zip(*sorted(points)), marker="o", label=arm, linewidth=2)
     axes.set_xlabel("parked KV / CPU tier")
-    axes.set_ylabel("returning KV read from storage, %")
+    axes.set_ylabel("returning KV read from storage or computed again, %")
     axes.set_title(title)
     axes.legend(fontsize=8, frameon=False)
     axes.spines[["top", "right"]].set_visible(False)
@@ -168,12 +170,18 @@ def main():
         return evictor(rows)
     if args.timeline:
         return timeline(rows)
-    groups = defaultdict(lambda: defaultdict(dict))
+    groups, loads = defaultdict(lambda: defaultdict(dict)), {}
     for r in rows:
         name = f"{r['trace']}, CPU tier {r['cpu_over_gpu']:g} times the GPU cache"
         if r["background"]:
             name += f", {r['background']:g} one-off prompts per turn"
-        groups[name][r["pressure"], r["arm"]][r["draw"]] = r
+        if r["pauses"] != [1, 1]:
+            name += ", pauses x {:g} after tools and x {:g} after answers".format(
+                *r["pauses"]
+            )
+        if developers := r["developers"]:  # the tier has the same size in every draw
+            loads[name] = "Developers"
+        groups[name][developers or r["pressure"], r["arm"]][r["draw"]] = r
     for name, cells in groups.items():
         print(f"{name}\n")
         if args.plot:
@@ -181,7 +189,7 @@ def main():
         elif args.detail:
             detail(cells, args.detail)
         else:
-            sweep(cells)
+            sweep(cells, loads.get(name, "Parked KV / CPU tier"))
 
 
 if __name__ == "__main__":
