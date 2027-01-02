@@ -74,8 +74,8 @@ from vllm.third_party.flash_linear_attention.ops.utils import (
 )
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import (
+    LayerName,
     LayerNameType,
-    _encode_layer_name,
     _resolve_layer_name,
     async_tensor_h2d,
     current_stream,
@@ -391,7 +391,7 @@ def gated_delta_net_prefill_cudnn_in_pool(
         assert state_checkpoints is not None
         variant_pack[tensors["state_checkpoints"]] = state_checkpoints
     workspace = torch.empty(workspace_size, dtype=torch.uint8, device=q.device)
-    handle = get_handle(q.device, current_stream())
+    handle = get_handle(q.device, current_stream().native_handle)
     execute_graph(graph, variant_pack, workspace, handle)
     return output
 
@@ -1551,7 +1551,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             ],
             dim=-1,
         )
-        layer_name = _encode_layer_name(self.prefix)
+        layer_name = LayerName(self.prefix)
         decay_beta = (
             torch.ops.vllm.mistral5_gdp_decay_beta(
                 hidden_states,

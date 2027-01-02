@@ -73,8 +73,8 @@ from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.platform_utils import num_compute_units
 from vllm.utils.torch_utils import (
     STR_DTYPE_TO_TORCH_DTYPE,
+    LayerName,
     LayerNameType,
-    _encode_layer_name,
     _resolve_layer_name,
     direct_register_custom_op,
 )
@@ -685,7 +685,10 @@ def sparse_attn_indexer(
     decode_budget = envs.VLLM_SPARSE_INDEXER_MAX_DECODE_LOGITS_MB * 1024 * 1024
     chunk_decode = (
         decode_budget > 0
-        and current_platform.is_device_capability_family(100)
+        and (
+            current_platform.is_device_capability_family(100)
+            or current_platform.is_device_capability_family(110)
+        )
         and not use_pcp
         and dcp_world_size == 1
         and topk_backend in ("auto", "persistent")
@@ -735,7 +738,12 @@ def sparse_attn_indexer(
         # splitter caps prefill logits at the budget in FP32. DeepSelect ranks
         # BF16 logits without the copy, but the bound keeps it for chunks that
         # DeepSelect does not take (e.g. under DCP).
-        split_kv = 384 if current_platform.is_device_capability_family(100) else 256
+        split_kv = (
+            384
+            if current_platform.is_device_capability_family(100)
+            or current_platform.is_device_capability_family(110)
+            else 256
+        )
         row_align = math.lcm(split_kv, 1024 // logits_dtype.itemsize)
         copy_bytes = 0 if logits_dtype == torch.float32 else torch.float32.itemsize
         decode_copy_bytes = copy_bytes if fp32_decode_logits else 0
@@ -1648,7 +1656,7 @@ class SparseAttnIndexer(CustomOp):
             q_values, q_scale = q_quant, None
         return torch.ops.vllm.sparse_attn_indexer(
             hidden_states,
-            _encode_layer_name(self.k_cache.prefix),
+            LayerName(self.k_cache.prefix),
             self.k_cache.kv_cache,
             q_values,
             q_scale,
@@ -1664,7 +1672,7 @@ class SparseAttnIndexer(CustomOp):
             self.skip_k_cache_insert,
             self.use_pcp,
             self.pcp_shard_decode_requests,
-            _encode_layer_name(self.dense_mha_metadata_layer_name),
+            LayerName(self.dense_mha_metadata_layer_name),
             self.use_fp4_cache,
             self.dcp_rank,
             self.dcp_world_size,
@@ -1710,7 +1718,7 @@ class SparseAttnIndexer(CustomOp):
         ):
             return torch.ops.vllm.rocm_aiter_sparse_attn_indexer(
                 hidden_states,
-                _encode_layer_name(self.k_cache.prefix),
+                LayerName(self.k_cache.prefix),
                 self.k_cache.kv_cache,
                 q_quant,
                 k,
